@@ -7,6 +7,7 @@ from uuid import UUID
 from pipecat.frames.frames import (
     EndWorkerFrame,
     Frame,
+    InterimTranscriptionFrame,
     InterruptionFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
@@ -73,6 +74,11 @@ class ConversationEngineProcessor(FrameProcessor):
         # end-of-turn signal is treated as the end of the turn.
         self._fallback_seconds = fallback_seconds
         self._fallback: asyncio.Task | None = None
+        # ...and it is a *startup* net, not a per-turn one. Once a single
+        # UserStoppedSpeakingFrame has arrived, the pipeline is proven to
+        # produce end-of-turn signals and the timer is never armed again. See
+        # `_arm_fallback` for what goes wrong otherwise.
+        self._end_of_turn_signal_seen = False
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
@@ -80,6 +86,16 @@ class ConversationEngineProcessor(FrameProcessor):
         if isinstance(frame, (UserStartedSpeakingFrame, InterruptionFrame)):
             await self._cancel_in_flight_turn()
             await self.push_frame(frame, direction)
+            return
+
+        if isinstance(frame, InterimTranscriptionFrame):
+            # Consumed, not forwarded. `interim_results=True` makes Deepgram
+            # emit a partial every few hundred milliseconds, and
+            # InterimTranscriptionFrame subclasses TextFrame *without*
+            # subclassing TranscriptionFrame — so it slips past the check
+            # below and lands downstream, where the transport reports it as
+            # bot output. Turn boundaries come from VAD and the buffer only
+            # wants finals, so there is nothing here to keep.
             return
 
         if isinstance(frame, TranscriptionFrame):
@@ -94,6 +110,7 @@ class ConversationEngineProcessor(FrameProcessor):
             return
 
         if isinstance(frame, UserStoppedSpeakingFrame):
+            self._end_of_turn_signal_seen = True
             await self.push_frame(frame, direction)
             if self._buffer:
                 await self._start_turn()
@@ -126,6 +143,17 @@ class ConversationEngineProcessor(FrameProcessor):
         logger.info("cancelled in-flight turn: user started speaking again")
 
     def _arm_fallback(self) -> None:
+        """Only ever armed before the first end-of-turn signal of the session.
+
+        Deepgram's `utterance_end_ms` is longer than the VAD stop threshold, so
+        a final transcript regularly arrives *after* the turn it belongs to has
+        already run. Arming the timer on that trailing final meant the bot
+        replied a second time, seconds later, to a fragment of an utterance it
+        had already answered — which on a live call sounds like the bot talking
+        to itself. The net exists to catch a pipeline assembled without a turn
+        processor, and one UserStoppedSpeakingFrame rules that out for good."""
+        if self._end_of_turn_signal_seen:
+            return
         if self._fallback is not None:
             self._fallback.cancel()
         self._fallback = asyncio.create_task(self._fallback_turn())

@@ -8,6 +8,7 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     TextFrame,
+    InterimTranscriptionFrame,
     TranscriptionFrame,
     TTSSpeakFrame,
     UserStartedSpeakingFrame,
@@ -276,3 +277,44 @@ async def test_fallback_does_not_fire_when_the_turn_ends_normally(processor, pus
     await asyncio.sleep(0.15)
     starts_after = len([f for f, _ in pushed if isinstance(f, LLMFullResponseStartFrame)])
     assert starts_after == starts_before == 1
+
+
+def _interim(text: str) -> InterimTranscriptionFrame:
+    return InterimTranscriptionFrame(text=text, user_id="user", timestamp="2026-08-05T00:00:00Z")
+
+
+async def test_interim_transcripts_are_consumed_not_forwarded(processor, pushed):
+    """`interim_results=True` means Deepgram emits a partial every few hundred
+    milliseconds. `InterimTranscriptionFrame` subclasses `TextFrame` but *not*
+    `TranscriptionFrame`, so an isinstance check written against the latter
+    misses it entirely and every partial gets pushed downstream — where it
+    shows up in the transport's event stream as text the bot produced.
+
+    This processor doesn't use interims: turn boundaries come from VAD and the
+    buffer only wants finals. So they stop here."""
+    await processor.process_frame(_interim("yes I thi"), FrameDirection.DOWNSTREAM)
+    await processor.process_frame(_interim("yes I think so"), FrameDirection.DOWNSTREAM)
+
+    assert [f for f, _ in pushed] == []
+    assert processor._buffer == []
+
+
+async def test_a_late_final_transcript_does_not_run_a_second_turn(processor, pushed, store):
+    """Deepgram can emit a final *after* VAD has already called end-of-speech —
+    `utterance_end_ms` is 1200ms and the VAD stop threshold is shorter.
+
+    That trailing final lands with the turn already run and the buffer cleared,
+    so it re-arms the fallback and, seconds later, the bot answers a fragment
+    of an utterance it already replied to. On a live call that reads as the bot
+    talking to itself."""
+    processor._fallback_seconds = 0.05
+    await _say(processor, "yes")
+    assert len([f for f, _ in pushed if isinstance(f, LLMFullResponseStartFrame)]) == 1
+
+    await processor.process_frame(_transcription("that's right"), FrameDirection.DOWNSTREAM)
+    await asyncio.sleep(0.2)
+    if processor._turn is not None:
+        await asyncio.gather(processor._turn, return_exceptions=True)
+
+    starts = len([f for f, _ in pushed if isinstance(f, LLMFullResponseStartFrame)])
+    assert starts == 1, f"the trailing final ran a second turn ({starts} turns for one utterance)"
