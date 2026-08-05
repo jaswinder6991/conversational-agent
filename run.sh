@@ -33,7 +33,12 @@ if lsof -ti:"$PORT" >/dev/null 2>&1; then
     lsof -ti:$PORT | xargs kill -9"
 fi
 
-docker info >/dev/null 2>&1 || die "the Docker daemon isn't running — start Docker Desktop and try again.
+# Note this checks the *engine*, not the app. Docker Desktop's window can be
+# open with the engine stopped — the socket file is left behind, so it looks
+# fine right up until something tries to use it.
+docker info >/dev/null 2>&1 || die "can't reach the Docker engine.
+Docker Desktop's window being open isn't enough — check the status indicator
+says 'Engine running', or quit and reopen it. Then try again.
 (Or point POSTGRES_HOST/POSTGRES_PORT at a Postgres you're running yourself.)"
 
 step "› starting postgres"
