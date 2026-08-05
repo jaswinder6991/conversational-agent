@@ -31,6 +31,12 @@ gathering to finish and send a complete offer rather than trickling candidates.
     h1 { font-size: 1.15rem; margin: 0 0 .25rem; }
     .meta { color: var(--muted); font-size: .78rem; margin: 0 0 1rem; }
     .meta a { color: var(--muted); }
+    details.meta summary { cursor: pointer; }
+    details.meta pre {
+      background: #f9fafb; border: 1px solid var(--line); border-radius: .35rem;
+      padding: .4rem .55rem; margin: .5rem 0 .35rem; font-size: .74rem;
+      white-space: pre-wrap; overflow-wrap: anywhere;
+    }
 
     .callbar {
       display: flex; align-items: center; gap: .75rem; padding: .75rem .9rem;
@@ -72,6 +78,20 @@ gathering to finish and send a complete offer rather than trickling candidates.
     <a href="{% url 'chat:conversation' conversation.id %}">open as chat</a> ·
     <a href="/admin/persistence_django/conversation/{{ conversation.id }}/change/">inspect in admin</a>
   </p>
+
+  {% comment %}
+  The playground runs the same pipeline through pipecat's development runner —
+  same `run_call`, same processors — but exposes its raw frame and metrics view,
+  which is the thing to reach for when a call misbehaves and this UI only shows
+  you the outcome.
+  {% endcomment %}
+  <details class="meta">
+    <summary>Debug this conversation in the pipecat playground</summary>
+    <pre>python -m voice.bot --conversation-id {{ conversation.id }}</pre>
+    Then open <a href="http://localhost:7860">localhost:7860</a>. Same pipeline, same
+    conversation — it shows the frame-by-frame view this page deliberately doesn't.
+    Stop the call here first; two bots on one conversation will race for the turn.
+  </details>
 
   <div class="callbar">
     <span class="dot" id="dot"></span>

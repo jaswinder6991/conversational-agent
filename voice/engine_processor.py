@@ -74,6 +74,12 @@ class ConversationEngineProcessor(FrameProcessor):
         # end-of-turn signal is treated as the end of the turn.
         self._fallback_seconds = fallback_seconds
         self._fallback: asyncio.Task | None = None
+        # What the in-flight turn is carrying, and whether the agent has
+        # actually started answering it. Together they decide whether cancelling
+        # that turn should throw the user's words away — see
+        # `_cancel_in_flight_turn`.
+        self._in_flight_text = ""
+        self._reply_started = False
         # ...and it is a *startup* net, not a per-turn one. Once a single
         # UserStoppedSpeakingFrame has arrived, the pipeline is proven to
         # produce end-of-turn signals and the timer is never armed again. See
@@ -129,18 +135,44 @@ class ConversationEngineProcessor(FrameProcessor):
         Nothing is half-written by this: `ConversationRunner.advance` persists
         the turn in a single `save_turn` after the LLM calls resolve, so a
         cancellation either lands before that (nothing written) or after it
-        (a complete turn). The interrupted utterance is simply dropped — the
-        user is mid-correction, and their new one carries the intent."""
+        (a complete turn).
+
+        **Whether the user's words go with it depends on why we're here**, and
+        getting that wrong loses half a sentence:
+
+        - The agent had already started speaking. This is a real interruption —
+          the user is talking over an answer they have heard the start of, so
+          they are correcting or redirecting, and their new utterance carries
+          the intent. Drop what the cancelled turn was holding.
+
+        - The agent had said nothing yet. Then this is not an interruption at
+          all: VAD called the end of a turn after 0.8s of silence and the user
+          was simply pausing mid-sentence — which people do constantly on an
+          open question like "what accommodations would help?". Their earlier
+          words go back to the front of the buffer, so the turn that eventually
+          runs sees the whole sentence instead of its tail. Dropping them meant
+          the agent answered "be really helpful if that can be considered",
+          having never heard "It would"."""
         self._awaiting_transcript = False
         self._cancel_fallback()
         if self._turn is None or self._turn.done():
+            self._in_flight_text = ""
             return
         self._turn.cancel()
         try:
             await self._turn
         except (asyncio.CancelledError, Exception):
             pass
-        logger.info("cancelled in-flight turn: user started speaking again")
+
+        if self._in_flight_text and not self._reply_started:
+            self._buffer.insert(0, self._in_flight_text)
+            logger.info(
+                "user paused mid-sentence rather than finishing; keeping %r",
+                self._in_flight_text,
+            )
+        else:
+            logger.info("cancelled in-flight turn: user talked over the reply")
+        self._in_flight_text = ""
 
     def _arm_fallback(self) -> None:
         """Only ever armed before the first end-of-turn signal of the session.
@@ -177,18 +209,29 @@ class ConversationEngineProcessor(FrameProcessor):
             await self._start_turn()
 
     async def _start_turn(self) -> None:
+        # Cancel *before* reading the buffer, not after: a cancelled turn can
+        # hand its words back (see `_cancel_in_flight_turn`), and they have to
+        # be in the buffer before we take a snapshot of it or they are lost
+        # exactly the way they were being lost before.
         self._cancel_fallback()
+        await self._cancel_in_flight_turn()
+
         user_text = " ".join(self._buffer).strip()
         self._buffer.clear()
         if not user_text:
             return
-        await self._cancel_in_flight_turn()
+        self._in_flight_text = user_text
+        self._reply_started = False
         self._turn = asyncio.create_task(self._run_turn(user_text))
 
     async def _run_turn(self, user_text: str) -> None:
         await self.push_frame(LLMFullResponseStartFrame())
 
         async def speak(chunk: str) -> None:
+            # The moment the agent has committed to saying something, a later
+            # cancellation becomes a genuine interruption rather than a
+            # premature end-of-turn.
+            self._reply_started = True
             await self.push_frame(TextFrame(chunk))
 
         try:

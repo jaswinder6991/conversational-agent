@@ -318,3 +318,63 @@ async def test_a_late_final_transcript_does_not_run_a_second_turn(processor, pus
 
     starts = len([f for f, _ in pushed if isinstance(f, LLMFullResponseStartFrame)])
     assert starts == 1, f"the trailing final ran a second turn ({starts} turns for one utterance)"
+
+
+async def test_a_pause_mid_sentence_does_not_lose_the_first_half(processor, pushed, store):
+    """VAD decides a turn ended after 0.8s of silence, but people pause for
+    longer than that inside a sentence — especially on an open question like
+    "what accommodations would help?".
+
+    When that happens the turn starts on a partial utterance, the user carries
+    on, and `UserStartedSpeakingFrame` cancels the in-flight turn. The words it
+    was carrying must come back: the user was still talking, not correcting
+    themselves, and dropping them means the agent answers the tail of a
+    sentence it never heard the start of."""
+    await processor.process_frame(_transcription("It would"), FrameDirection.DOWNSTREAM)
+    await processor.process_frame(UserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+
+    # They carry on before the agent has said anything.
+    await processor.process_frame(UserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    await processor.process_frame(
+        _transcription("be really helpful to have a chair"), FrameDirection.DOWNSTREAM
+    )
+    await processor.process_frame(UserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    if processor._turn is not None:
+        await asyncio.gather(processor._turn, return_exceptions=True)
+
+    transcript = await store.load_transcript(processor._conversation_id)
+    said = [m.content for m in transcript if m.role == "user"]
+    assert said == ["It would be really helpful to have a chair"], said
+
+
+async def test_talking_over_the_agent_still_discards_the_old_utterance(processor, pushed, store):
+    """The other half of the rule. Once the agent has started answering, the
+    user talking is a real interruption — they have heard the start of the
+    reply and are redirecting — so the utterance being answered is stale and
+    must not be glued onto the front of the new one."""
+    await _say(processor, "yes")  # runs to completion; the agent replies
+    assert any(isinstance(f, TextFrame) for f, _ in pushed)
+
+    await processor.process_frame(UserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    await processor.process_frame(_transcription("actually, no"), FrameDirection.DOWNSTREAM)
+    await processor.process_frame(UserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    if processor._turn is not None:
+        await asyncio.gather(processor._turn, return_exceptions=True)
+
+    said = [m.content for m in await store.load_transcript(processor._conversation_id)
+            if m.role == "user"]
+    assert said == ["yes", "actually, no"], said
+
+
+async def test_an_interrupted_reply_does_not_replay_its_question(processor, pushed, store):
+    """A turn cancelled *while speaking* is dropped whole — the user's words
+    included. Restoring them there would make the agent answer a question it
+    was already halfway through answering when it got cut off."""
+    await processor.process_frame(_transcription("I think so"), FrameDirection.DOWNSTREAM)
+    await processor.process_frame(UserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    if processor._turn is not None:
+        await asyncio.gather(processor._turn, return_exceptions=True)
+
+    # Reply delivered, so this is an interruption rather than a pause.
+    await processor.process_frame(UserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    assert processor._buffer == []
