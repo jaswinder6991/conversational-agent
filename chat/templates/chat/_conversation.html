@@ -1,0 +1,48 @@
+{% comment %}
+The whole conversation: transcript + composer, in one swappable container.
+
+The full page {% include %}s this, and an HTMX POST replaces it outerHTML. One
+source of truth means the two render paths cannot drift — the fragment a turn
+returns is byte-identical to what a reload would have produced.
+{% endcomment %}
+<div id="conversation">
+  <p class="meta">
+    <code>{{ conversation.id }}</code> · {{ conversation.workflow_name }} · turn {{ conversation.turn_index }}
+    {% if conversation.is_complete %}· <span class="done">complete</span>{% endif %}
+  </p>
+
+  <div class="transcript" id="transcript">
+    {% for message in transcript %}
+      <div class="message {{ message.role }}">{{ message.content }}</div>
+    {% endfor %}
+    {% comment %}Shown by htmx for the duration of the request; a turn takes
+    seconds, and a page that just sits there reads as broken.{% endcomment %}
+    <div class="message agent typing htmx-indicator" id="typing"><i></i><i></i><i></i></div>
+  </div>
+
+  {% if conversation.is_complete %}
+    <div class="complete">
+      <strong>Conversation complete.</strong> Structured output:
+      <pre>{{ structured_output_json|default:"(pending)" }}</pre>
+    </div>
+  {% else %}
+    {% comment %}A real form with a real csrf_token: hx-post submits it as form
+    data, so Django's CSRF middleware is satisfied without any header plumbing,
+    and the page still works end-to-end with JavaScript disabled (the view falls
+    back to POST -> redirect -> GET when there is no HX-Request header).
+    {% endcomment %}
+    <form class="composer"
+          method="post"
+          action="{% url 'chat:conversation' conversation.id %}"
+          hx-post="{% url 'chat:conversation' conversation.id %}"
+          hx-target="#conversation"
+          hx-swap="outerHTML"
+          hx-indicator="#typing"
+          hx-disabled-elt="find button">
+      {% csrf_token %}
+      {{ form.turn_index }}
+      {{ form.message }}
+      <button type="submit">Send</button>
+    </form>
+  {% endif %}
+</div>

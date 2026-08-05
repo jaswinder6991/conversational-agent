@@ -1,0 +1,112 @@
+{% load static %}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Employee Return Coordinator</title>
+  <script src="{% static 'chat/htmx.min.js' %}" defer></script>
+  <style>
+    :root { --agent: #eef2ff; --user: #dcfce7; --line: #e5e7eb; --muted: #6b7280; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif; color: #111827;
+      max-width: 680px; margin: 0 auto; padding: 1.5rem 1rem 2rem;
+      display: flex; flex-direction: column; min-height: 100vh;
+    }
+    h1 { font-size: 1.15rem; margin: 0 0 .25rem; }
+    .meta { color: var(--muted); font-size: .78rem; margin: 0 0 1rem; }
+    .meta code { font-size: .78rem; }
+    .done { color: #137333; font-weight: 600; }
+
+    #conversation { display: flex; flex-direction: column; flex: 1; }
+    .transcript { display: flex; flex-direction: column; gap: .45rem; flex: 1; }
+    .message {
+      padding: .6rem .9rem; border-radius: 1rem; max-width: 78%;
+      line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere;
+    }
+    .agent { background: var(--agent); border-bottom-left-radius: .25rem; align-self: flex-start; }
+    .user  { background: var(--user);  border-bottom-right-radius: .25rem; align-self: flex-end; }
+    .pending { opacity: .55; }
+
+    /* htmx toggles .htmx-request on the indicator for the life of the request.
+       Its own injected stylesheet animates .htmx-indicator via opacity; these
+       rules are more specific and switch display instead, so the bubble takes
+       no layout space when idle. */
+    .typing { display: none; gap: .25rem; padding: .8rem .9rem; }
+    .typing.htmx-request { display: flex; opacity: 1; }
+    .typing i { width: .4rem; height: .4rem; border-radius: 50%; background: #94a3b8; animation: blink 1.2s infinite; }
+    .typing i:nth-child(2) { animation-delay: .2s; }
+    .typing i:nth-child(3) { animation-delay: .4s; }
+    @keyframes blink { 0%, 60%, 100% { opacity: .25 } 30% { opacity: 1 } }
+
+    .composer {
+      position: sticky; bottom: 0; background: #fff; padding-top: .75rem;
+      border-top: 1px solid var(--line); margin-top: 1rem; display: flex; gap: .5rem;
+    }
+    .composer textarea {
+      flex: 1; resize: none; font: inherit; padding: .55rem .7rem;
+      border: 1px solid var(--line); border-radius: .5rem;
+    }
+    .composer button {
+      font: inherit; padding: 0 1.1rem; border: 0; border-radius: .5rem;
+      background: #4f46e5; color: #fff; cursor: pointer;
+    }
+    .composer button:disabled { background: #a5b4fc; cursor: default; }
+
+    .complete { background: #fef9c3; padding: 1rem; border-radius: .5rem; margin-top: 1rem; }
+    pre { background: #fff; padding: .75rem; border-radius: .4rem; overflow-x: auto; font-size: .8rem; }
+    .error { color: #a50e0e; font-size: .85rem; margin-top: .5rem; }
+  </style>
+</head>
+<body>
+  <h1>Employee Return Coordinator</h1>
+
+  {% include "chat/_conversation.html" %}
+
+  <p class="error" id="error" hidden>Something went wrong sending that. Try again.</p>
+
+  <script>
+    // Deliberately small, and deliberately outside the swapped region so it is
+    // bound once rather than re-executed on every turn.
+    const scrollDown = () => window.scrollTo({ top: document.body.scrollHeight, behavior: "smooth" });
+
+    // Enter sends, shift+Enter newlines.
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.shiftKey) return;
+      const form = event.target.closest?.("form.composer");
+      if (!form || event.target.tagName !== "TEXTAREA") return;
+      event.preventDefault();
+      if (event.target.value.trim()) form.requestSubmit();
+    });
+
+    // Echo the user's message immediately. A turn is a couple of LLM calls, and
+    // without this the text vanishes from the box with nothing to show for it.
+    document.body.addEventListener("htmx:beforeRequest", (event) => {
+      document.getElementById("error").hidden = true;
+      const textarea = event.detail.elt.querySelector("textarea");
+      if (!textarea) return;
+      const bubble = document.createElement("div");
+      bubble.className = "message user pending";
+      bubble.textContent = textarea.value;
+      document.getElementById("typing").before(bubble);
+      // Safe to clear: htmx snapshots the form values before this event fires,
+      // so the request still carries the message. Leaving it would show the
+      // same text twice — once as a bubble, once still sitting in the box.
+      textarea.value = "";
+      scrollDown();
+    });
+
+    // The swap replaces the composer with a fresh, empty one carrying the new
+    // turn_index — so there is nothing to clear, only somewhere to put focus.
+    document.body.addEventListener("htmx:afterSwap", () => {
+      document.querySelector("form.composer textarea")?.focus();
+      scrollDown();
+    });
+
+    document.body.addEventListener("htmx:responseError", () => {
+      document.querySelector(".message.user.pending")?.remove();
+      document.getElementById("error").hidden = false;
+    });
+  </script>
+</body>
+</html>
