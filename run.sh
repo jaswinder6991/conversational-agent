@@ -60,8 +60,12 @@ cat <<BANNER
     http://localhost:$PORT/          everything starts here
     http://localhost:$PORT/admin/    transcripts, slot events, structured output
 
-  Ctrl-C to stop. Postgres keeps running — 'docker compose down' stops it.
+  Chat and voice both run from this one process. Ctrl-C to stop.
+  Postgres keeps running — 'docker compose down' stops it.
 
 BANNER
 
-exec "$PYTHON" manage.py runserver "$PORT"
+# uvicorn rather than `manage.py runserver`, because voice signalling is a
+# FastAPI route mounted alongside Django (see app.py) and runserver only knows
+# about the Django half.
+exec "$PYTHON" -m uvicorn app:application --host 0.0.0.0 --port "$PORT" --reload

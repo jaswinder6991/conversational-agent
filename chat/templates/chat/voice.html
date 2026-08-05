@@ -1,0 +1,235 @@
+{% comment %}
+The voice UI. Two independent halves, on purpose:
+
+  1. A WebRTC peer connection carrying audio, negotiated against /api/offer.
+  2. A transcript panel polling /chat/<id>/transcript.json.
+
+The second one reads the *database*, not the audio pipeline. Every turn is
+persisted before the agent finishes speaking it, so Postgres is a complete and
+current view of the call — which is why this panel needs no RTVI plumbing and
+why it is the same conversation you'd see in the chat UI.
+
+WebRTC here is plain browser API: no client SDK, no bundler, no build step,
+same as the vendored htmx. Signalling is one POST, because we wait for ICE
+gathering to finish and send a complete offer rather than trickling candidates.
+{% endcomment %}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Voice call — {{ conversation.workflow_name }}</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><text y='14' font-size='14'>&#128172;</text></svg>">
+  <style>
+    :root { --agent: #eef2ff; --user: #dcfce7; --line: #e5e7eb; --muted: #6b7280; --indigo: #4f46e5; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif; color: #111827;
+      max-width: 680px; margin: 0 auto; padding: 1.5rem 1rem 2rem;
+      display: flex; flex-direction: column; min-height: 100vh;
+    }
+    h1 { font-size: 1.15rem; margin: 0 0 .25rem; }
+    .meta { color: var(--muted); font-size: .78rem; margin: 0 0 1rem; }
+    .meta a { color: var(--muted); }
+
+    .callbar {
+      display: flex; align-items: center; gap: .75rem; padding: .75rem .9rem;
+      border: 1px solid var(--line); border-radius: .6rem; margin-bottom: 1rem;
+    }
+    .dot { width: .6rem; height: .6rem; border-radius: 50%; background: #9ca3af; flex-shrink: 0; }
+    .dot.live { background: #16a34a; animation: pulse 1.6s infinite; }
+    .dot.error { background: #dc2626; }
+    @keyframes pulse { 0%,100% { opacity: 1 } 50% { opacity: .35 } }
+    #status { font-size: .88rem; flex: 1; }
+    #lang {
+      font-size: .72rem; color: var(--muted); border: 1px solid var(--line);
+      border-radius: 1rem; padding: .1rem .55rem;
+    }
+    button {
+      font: inherit; font-size: .88rem; padding: .4rem 1rem; border: 0;
+      border-radius: .45rem; background: var(--indigo); color: #fff; cursor: pointer;
+    }
+    button:disabled { background: #c7d2fe; cursor: default; }
+    button.hangup { background: #dc2626; }
+
+    .transcript { display: flex; flex-direction: column; gap: .45rem; flex: 1; }
+    .message {
+      padding: .6rem .9rem; border-radius: 1rem; max-width: 78%;
+      line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere;
+    }
+    .agent { background: var(--agent); border-bottom-left-radius: .25rem; align-self: flex-start; }
+    .user  { background: var(--user);  border-bottom-right-radius: .25rem; align-self: flex-end; }
+    .hint { color: var(--muted); font-size: .82rem; text-align: center; margin: 2rem 0; line-height: 1.6; }
+
+    .complete { background: #fef9c3; padding: 1rem; border-radius: .5rem; margin-top: 1rem; }
+    pre { background: #fff; padding: .75rem; border-radius: .4rem; overflow-x: auto; font-size: .8rem; }
+  </style>
+</head>
+<body>
+  <h1>Voice call</h1>
+  <p class="meta">
+    <code>{{ conversation.workflow_name }}</code> ·
+    <a href="{% url 'chat:conversation' conversation.id %}">open as chat</a> ·
+    <a href="/admin/persistence_django/conversation/{{ conversation.id }}/change/">inspect in admin</a>
+  </p>
+
+  <div class="callbar">
+    <span class="dot" id="dot"></span>
+    <span id="status">Ready to call.</span>
+    <span id="lang">{{ language }}</span>
+    <button id="call">Start call</button>
+  </div>
+
+  <div class="transcript" id="transcript"></div>
+
+  <p class="hint" id="hint">
+    The agent speaks first. Answer out loud — and try switching language
+    mid-call: say <em>“can we do this in Spanish?”</em> and it will follow you.
+    <br>This transcript is read from the database, not the audio pipeline.
+  </p>
+
+  <div id="output"></div>
+
+  <audio id="audio" autoplay></audio>
+
+  <script>
+    const conversationId = "{{ conversation.id }}";
+    const transcriptUrl = "{% url 'chat:transcript' conversation.id %}";
+
+    const el = (id) => document.getElementById(id);
+    const setStatus = (text, state) => {
+      el("status").textContent = text;
+      el("dot").className = "dot" + (state ? " " + state : "");
+    };
+
+    let pc = null;
+    let poller = null;
+
+    async function startCall() {
+      el("call").disabled = true;
+      setStatus("Requesting microphone…");
+
+      let mic;
+      try {
+        mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (err) {
+        // By far the most common failure, and the one where a generic
+        // "something went wrong" wastes the most time.
+        setStatus("Microphone permission denied — allow it and reload.", "error");
+        el("call").disabled = false;
+        return;
+      }
+
+      setStatus("Connecting…");
+      pc = new RTCPeerConnection();
+      mic.getTracks().forEach((track) => pc.addTrack(track, mic));
+      // The bot's audio. Without a transceiver the offer advertises no place to
+      // send it and the call connects silently in one direction.
+      pc.addTransceiver("audio", { direction: "recvonly" });
+      pc.ontrack = (event) => { el("audio").srcObject = event.streams[0]; };
+
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === "connected") setStatus("Connected — the agent will speak first.", "live");
+        if (pc.connectionState === "failed") setStatus("Connection failed.", "error");
+        if (pc.connectionState === "disconnected" || pc.connectionState === "closed") endCall("Call ended.");
+      };
+
+      await pc.setLocalDescription(await pc.createOffer());
+      await iceGatheringComplete(pc);
+
+      const response = await fetch("/api/offer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sdp: pc.localDescription.sdp,
+          type: pc.localDescription.type,
+          conversation_id: conversationId,
+        }),
+      });
+
+      if (!response.ok) {
+        setStatus("The server refused the call (" + response.status + ").", "error");
+        el("call").disabled = false;
+        return;
+      }
+
+      await pc.setRemoteDescription(await response.json());
+      el("call").textContent = "Hang up";
+      el("call").className = "hangup";
+      el("call").disabled = false;
+      el("call").onclick = () => endCall("Call ended.");
+    }
+
+    // Non-trickle: wait for gathering to finish so one POST carries a complete
+    // offer. Trickle would need a second endpoint for candidates and buys
+    // nothing when the bot is on the same host.
+    function iceGatheringComplete(pc) {
+      if (pc.iceGatheringState === "complete") return Promise.resolve();
+      return new Promise((resolve) => {
+        const check = () => {
+          if (pc.iceGatheringState === "complete") {
+            pc.removeEventListener("icegatheringstatechange", check);
+            resolve();
+          }
+        };
+        pc.addEventListener("icegatheringstatechange", check);
+        // Some networks never reach "complete". The candidates gathered by now
+        // are enough on localhost, and a call that starts beats one that waits.
+        setTimeout(resolve, 2000);
+      });
+    }
+
+    function endCall(message) {
+      if (pc) { pc.close(); pc = null; }
+      setStatus(message);
+      const button = el("call");
+      button.textContent = "Start call";
+      button.className = "";
+      button.disabled = false;
+      button.onclick = startCall;
+    }
+
+    el("call").onclick = startCall;
+
+    // --- The transcript, straight from Postgres --------------------------------
+
+    let lastRendered = -1;
+
+    async function refresh() {
+      let data;
+      try {
+        data = await (await fetch(transcriptUrl)).json();
+      } catch (err) {
+        return;  // A blip between polls is not worth showing anyone.
+      }
+
+      el("lang").textContent = data.language;
+
+      if (data.messages.length !== lastRendered) {
+        lastRendered = data.messages.length;
+        el("transcript").replaceChildren(
+          ...data.messages.map((message) => {
+            const div = document.createElement("div");
+            div.className = "message " + message.role;
+            div.textContent = message.content;
+            return div;
+          })
+        );
+        if (data.messages.length) el("hint").hidden = true;
+        window.scrollTo({ top: document.body.scrollHeight, behavior: "smooth" });
+      }
+
+      if (data.is_complete && data.structured_output) {
+        el("output").innerHTML =
+          '<div class="complete"><strong>Conversation complete.</strong><pre></pre></div>';
+        el("output").querySelector("pre").textContent =
+          JSON.stringify(data.structured_output, null, 2);
+        clearInterval(poller);
+      }
+    }
+
+    refresh();
+    poller = setInterval(refresh, 1000);
+  </script>
+</body>
+</html>

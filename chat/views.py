@@ -4,6 +4,7 @@ import json
 from urllib.parse import urlencode
 
 from asgiref.sync import async_to_sync
+from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 
 from chat.forms import TurnForm
@@ -39,18 +40,21 @@ SEED_CONTEXT_PARAMS = (
 )
 
 
-# Seed context used by the landing page's demo links, per workflow.
+# The demo employee, fixed. Every conversation started from the landing page is
+# about the same person with the same dates, so a reviewer comparing a chat run
+# against a voice run, or English against Spanish, is comparing the agent's
+# behaviour rather than two different scenarios. The URL parameters still
+# override all of it (see `new_conversation`) — this is just the default.
 #
-# This is a fourth place encoding per-workflow knowledge of what belongs in
-# `context` (with SEED_CONTEXT_PARAMS above, `seed_demo_conversation` and
-# `voice/bot.py`), and it is here for the same reason they are: `context` is an
-# untyped dict, so nothing can derive this generically. A `context_model` on
-# WorkflowDefinition would collapse all four — see the README's potential
-# improvements. It is *demo* data rather than platform data, which is why it
-# sits in the view and not in the workflow definition.
-#
-# internal_mobility genuinely needs its two: its opening message interpolates
-# them, so a link without them raises KeyError before the conversation starts.
+# It is also a fourth place encoding per-workflow knowledge of what belongs in
+# `context`, alongside SEED_CONTEXT_PARAMS above, `seed_demo_conversation` and
+# `voice/bot.py`. That is a real rough edge, caused by `context` being an
+# untyped dict that nothing can introspect; a `context_model` on
+# WorkflowDefinition would collapse all four. See the README's improvements.
+# internal_mobility genuinely cannot do without its two: its opening message
+# interpolates them, so a link that omits them raises KeyError before the
+# conversation exists.
+DEMO_EMPLOYEE = "David"
 DEMO_SEEDS = {
     "employee_return_v1": {"expected_return_date": "2026-09-01"},
     "internal_mobility_v1": {"current_location": "Berlin", "new_location": "Lisbon"},
@@ -62,16 +66,18 @@ LANGUAGE_NAMES = {"en": "English", "es": "Español"}
 def _workflow_cards() -> list[dict]:
     """Built from the registry, not a hardcoded list.
 
-    A workflow's supported languages are the keys of its `opening_messages`,
-    so a workflow that adds a language appears here with it automatically. The
-    same is true of the workflow itself: register a third one and it shows up
-    on this page with no edit here.
+    A workflow's supported languages are the keys of its `opening_messages`, so
+    a workflow that adds a language appears here with it automatically, and
+    registering a third workflow puts it on this page with no edit here.
+
+    Both surfaces get a link rather than chat getting a link and voice getting
+    a command to copy: `?surface=voice` sends the same creation path to the
+    voice UI instead of the chat one.
     """
     cards = []
     for name in registry.names():
         workflow = registry.get(name)
-        seeds = DEMO_SEEDS.get(name, {})
-        query = {"workflow": name, **seeds}
+        base = {"workflow": name, "employee_name": DEMO_EMPLOYEE, **DEMO_SEEDS.get(name, {})}
         cards.append(
             {
                 "name": name,
@@ -82,11 +88,8 @@ def _workflow_cards() -> list[dict]:
                     {
                         "code": code,
                         "label": LANGUAGE_NAMES.get(code, code),
-                        "chat_url": f"/chat/new/?{urlencode({**query, 'language': code})}",
-                        "voice_command": " ".join(
-                            ["python -m voice.bot", f"--workflow {name}", f"--language {code}"]
-                            + [f"--{k.replace('_', '-')} {v}" for k, v in seeds.items()]
-                        ),
+                        "chat_url": f"/chat/new/?{urlencode({**base, 'language': code})}",
+                        "voice_url": f"/chat/new/?{urlencode({**base, 'language': code, 'surface': 'voice'})}",
                     }
                     for code in workflow.opening_messages
                 ],
@@ -98,10 +101,10 @@ def _workflow_cards() -> list[dict]:
 def home(request):
     """The only URL a reviewer needs to be given.
 
-    Every entry point is reachable from here: both workflows on both surfaces,
-    the admin, and the voice command lines. Deliberately read-only — `/` used
-    to redirect to `/chat/new/`, so opening the root URL created a conversation
-    as a side effect."""
+    Every entry point is reachable from here: both workflows, both languages,
+    chat and voice, and the admin. Deliberately read-only — `/` used to redirect
+    to `/chat/new/`, so opening the root URL created a conversation as a side
+    effect."""
     recent = Conversation.objects.order_by("-created_at")[:8]
     return render(
         request,
@@ -109,7 +112,7 @@ def home(request):
         {
             "workflows": _workflow_cards(),
             "recent": recent,
-            "voice_url": VOICE_URL,
+            "employee": DEMO_EMPLOYEE,
         },
     )
 
@@ -145,7 +148,51 @@ def new_conversation(request):
     async_to_sync(store.create_conversation)(
         outcome.new_state, Message(role="agent", content=outcome.agent_message)
     )
-    return redirect("chat:conversation", conversation_id=outcome.new_state.conversation_id)
+    # One creation path, two destinations. A voice call needs a conversation to
+    # exist *before* it can be dialled — the greeting has to be written down for
+    # the bot to speak it and for the transcript panel to show it — so voice
+    # starts here too rather than creating its own.
+    route = "chat:voice" if request.GET.get("surface") == "voice" else "chat:conversation"
+    return redirect(route, conversation_id=outcome.new_state.conversation_id)
+
+
+def transcript_json(request, conversation_id):
+    """The voice UI's window into the conversation.
+
+    It polls this rather than reading anything out of the audio pipeline, and
+    that is the point: every turn is already persisted by `ConversationRunner`
+    before the agent finishes speaking it, so the database is a complete and
+    current view of the call. A transcript panel fed from Postgres is the same
+    panel for chat and for voice, needs no RTVI plumbing, and demonstrates the
+    property the whole architecture rests on — voice and text are one
+    conversation, not two that resemble each other.
+    """
+    row = get_object_or_404(Conversation, id=conversation_id)
+    store = DjangoPersistenceStore()
+    return JsonResponse(
+        {
+            "turn_index": row.turn_index,
+            "is_complete": row.is_complete,
+            "language": (row.context or {}).get("language", "en"),
+            "messages": [
+                {"role": message.role, "content": message.content}
+                for message in async_to_sync(store.load_transcript)(row.id)
+            ],
+            "structured_output": row.structured_output or None,
+        }
+    )
+
+
+def voice_call(request, conversation_id):
+    """The voice UI. Serves the page; the call itself is WebRTC to
+    `/api/offer`, which is FastAPI and lives outside Django (`voice/server.py`),
+    because pipecat's WebRTC pieces are built on it."""
+    row = get_object_or_404(Conversation, id=conversation_id)
+    return render(
+        request,
+        "chat/voice.html",
+        {"conversation": row, "language": (row.context or {}).get("language", "en")},
+    )
 
 
 def _render_context(store: DjangoPersistenceStore, row: Conversation) -> dict:

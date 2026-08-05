@@ -71,25 +71,25 @@
       <div class="row">
         <span class="label">Chat</span>
         {% for language in workflow.languages %}
-          <a class="btn" href="{{ language.chat_url }}">Start in {{ language.label }}</a>
+          <a class="btn" href="{{ language.chat_url }}">{{ language.label }}</a>
         {% endfor %}
       </div>
 
-      {% for language in workflow.languages %}
-        <div class="row">
-          <span class="label">{% if forloop.first %}Voice{% endif %}</span>
-          <pre>{{ language.voice_command }}</pre>
-        </div>
-      {% endfor %}
+      <div class="row">
+        <span class="label">Voice</span>
+        {% for language in workflow.languages %}
+          <a class="btn ghost" href="{{ language.voice_url }}">{{ language.label }}</a>
+        {% endfor %}
+      </div>
     </div>
   {% endfor %}
 
   <p class="lede" style="font-size:.84rem">
-    Voice runs as its own process — a call is a long-lived media session, not a
-    request/response cycle. Run one of the commands above, then open
-    <a href="{{ voice_url }}">{{ voice_url }}</a> and allow the microphone.
-    Language is fixed when the call starts: it configures speech-to-text, the
-    prompt and the voice together, so all three agree.
+    Every conversation is with the same employee, <strong>{{ employee }}</strong>, on the
+    same dates — so comparing chat against voice, or English against Spanish, compares the
+    agent's behaviour rather than two different scenarios. The language above is only
+    where the conversation <em>starts</em>: answer in the other one, or just ask, and it
+    switches mid-conversation on either surface.
   </p>
 
   <h2>Recent conversations</h2>
