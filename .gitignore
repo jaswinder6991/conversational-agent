@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.venv/
+.env
+db.sqlite3
+*.egg-info/
+.pytest_cache/
+.DS_Store
+staticfiles/
+.playwright-mcp/
+review_prep.md
+.claude/
+
+# Kept locally, not part of the submission.
+docs/PLAN.md
+problem.md

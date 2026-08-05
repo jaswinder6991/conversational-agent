@@ -1,0 +1,16 @@
+[tool.pytest.ini_options]
+# DJANGO_SETTINGS_MODULE is deliberately NOT set here. tests/engine, tests/workflows
+# and tests/llm_providers must be runnable as plain pytest with no Django, no DB, no
+# network (see docs/PLAN.md "Testing"). tests/persistence_django, tests/chat and
+# tests/voice need Django + a real test DB, so they're run with
+# DJANGO_SETTINGS_MODULE=config.settings set as an env var (see README) rather than
+# forcing django.setup() on every test in the suite.
+python_files = ["test_*.py"]
+testpaths = ["tests"]
+pythonpath = ["."]
+# Engine, providers and store are async; every test coroutine is a plain
+# `async def test_...` with no per-test decorator.
+asyncio_mode = "auto"
+markers = [
+    "integration: hits a real external service (OpenRouter/ElevenLabs); skipped unless the relevant API key is set",
+]

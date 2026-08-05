@@ -1,0 +1,12 @@
+django>=5.0,<6.0
+psycopg[binary]>=3.1,<4.0
+pydantic>=2.6,<3.0
+openai>=1.40,<3.0
+python-dotenv>=1.0,<2.0
+httpx>=0.27,<1.0   # used directly by voice/preflight.py
+gunicorn>=22.0,<23.0
+# Voice pipeline. Only imported by voice/ — the Django text path does not need it.
+pipecat-ai[deepgram,elevenlabs,openai,silero,webrtc]>=1.7,<2.0
+pipecat-ai-prebuilt>=0.1,<1.0   # browser client for the dev runner
+fastapi>=0.115,<1.0
+uvicorn>=0.30,<1.0

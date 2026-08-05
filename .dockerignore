@@ -1,0 +1,18 @@
+# The Dockerfile does `COPY . .`, so anything not excluded here ends up in the
+# image — including, without this file, .env with live API keys in a layer that
+# survives deleting the file later.
+.env
+*.env
+!.env.example
+
+.git
+.gitignore
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+.playwright-mcp/
+
+# Private notes, never shipped.
+review_prep.md
