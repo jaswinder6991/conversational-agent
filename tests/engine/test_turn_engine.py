@@ -335,3 +335,88 @@ async def test_language_defaults_to_english_when_context_says_nothing(toy_workfl
         new_state, toy_workflow, [_msg("agent", "Hi"), _msg("user", "yes")]
     )
     assert {call["language"] for call in fake.calls} == {"en"}
+
+
+# --- Language is conversation state, not a slot ---------------------------------
+
+
+def _spanish_request(state):
+    return [_msg("agent", "Hi there"), _msg("user", "¿podemos hablar en español?")]
+
+
+async def test_a_language_switch_is_persisted_to_context(toy_workflow, new_state):
+    """The reply for *this* turn is already in the new language without any of
+    this — the reply prompt tells the model to follow the user, and it does.
+    What the extraction adds is memory, and memory is the whole point: chat
+    holds no state between requests, so a switch that isn't written down
+    survives exactly one turn and reverts on the next page load."""
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[TurnScript(agent_message="Claro, sigamos en español.", language="es")]
+    )
+    outcome = await TurnEngine(llm=fake).handle_turn(
+        new_state, toy_workflow, _spanish_request(new_state)
+    )
+
+    assert outcome.new_state.context["language"] == "es"
+    assert any(e.event_type == EventType.LANGUAGE_CHANGED for e in outcome.events)
+
+
+async def test_the_next_turn_is_conducted_in_the_new_language(toy_workflow, new_state):
+    """The switch has to reach the *prompt*, not merely the stored context."""
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(agent_message="Claro.", language="es"),
+            TurnScript(agent_message="¿Y bien?"),
+        ]
+    )
+    engine = TurnEngine(llm=fake)
+
+    first = await engine.handle_turn(new_state, toy_workflow, _spanish_request(new_state))
+    await engine.handle_turn(
+        first.new_state, toy_workflow, [_msg("agent", "Claro."), _msg("user", "sí")]
+    )
+
+    assert [call["language"] for call in fake.extraction_calls] == ["en", "es"]
+
+
+async def test_no_language_report_leaves_the_conversation_where_it_was(toy_workflow, new_state):
+    """Omitting the field is the right answer on almost every turn, so it must
+    be inert rather than resetting anything to a default."""
+    spanish = new_state.model_copy(deep=True)
+    spanish.context["language"] = "es"
+    fake = ScriptedFakeLLMProvider(turn_script=[TurnScript(agent_message="Vale.")])
+
+    outcome = await TurnEngine(llm=fake).handle_turn(
+        spanish, toy_workflow, [_msg("agent", "Hola"), _msg("user", "sí")]
+    )
+
+    assert outcome.new_state.context["language"] == "es"
+    assert not any(e.event_type == EventType.LANGUAGE_CHANGED for e in outcome.events)
+
+
+async def test_reporting_the_unchanged_language_is_not_a_change(toy_workflow, new_state):
+    """A model that helpfully reports the language every turn must not fill the
+    event log with changes that did not happen."""
+    spanish = new_state.model_copy(deep=True)
+    spanish.context["language"] = "es"
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[TurnScript(agent_message="Vale.", language="es")]
+    )
+
+    outcome = await TurnEngine(llm=fake).handle_turn(
+        spanish, toy_workflow, [_msg("agent", "Hola"), _msg("user", "sí")]
+    )
+
+    assert not any(e.event_type == EventType.LANGUAGE_CHANGED for e in outcome.events)
+
+
+def test_language_is_on_the_container_and_not_a_slot():
+    """It is a property of the conversation, not an answer a workflow asked
+    for — so it must never surface in a workflow's structured output, and must
+    not be subject to the slot retry/defer lifecycle."""
+    schema = SlotExtractions.model_json_schema()
+    assert "language" in schema["properties"]
+    assert "language" not in schema["$defs"]["SlotExtraction"]["properties"]
+    # Omittable, unlike SlotExtraction.value: "not reported" has to be a legal
+    # and meaningful answer here, because it is the answer nearly every turn.
+    assert "language" not in schema.get("required", [])

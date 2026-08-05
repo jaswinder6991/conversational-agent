@@ -34,8 +34,11 @@ async def test_extract_slots_parses_a_valid_tool_call(tiny_workflow):
         workflow=tiny_workflow,
     )
 
-    assert extractions[0].slot_name == "confirmed"
-    assert extractions[0].value is True
+    assert extractions.slot_extractions[0].slot_name == "confirmed"
+    assert extractions.slot_extractions[0].value is True
+    # Omitted by the model entirely, which is the common case and must read as
+    # "language unchanged" rather than as a switch to nothing.
+    assert extractions.language is None
     assert completions.calls[0]["model"] == "test/model"
 
 

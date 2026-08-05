@@ -67,6 +67,29 @@ class SlotExtractions(BaseModel):
             "about. Omit slots they said nothing about."
         ),
     )
+    language: str | None = Field(
+        default=None,
+        description=(
+            "Set this ONLY if the user has changed the language of the conversation "
+            "— either by writing or speaking in a different one, or by asking you to "
+            "switch. Use the ISO 639-1 code ('en', 'es'). Leave it out entirely when "
+            "the language has not changed, which is almost every turn."
+        ),
+    )
+    """Language belongs on the container, not in `slot_extractions`.
+
+    It is a property of the *conversation*, not an answer to one of the
+    workflow's questions: no workflow asks it, every workflow has it, and it
+    would be wrong for it to show up in a workflow's structured output. Making
+    it a slot would also make it subject to the slot lifecycle — retried when
+    unresolved, deferred after too many attempts — which is meaningless for
+    something the user is not being asked.
+
+    Optional-and-omittable here, unlike `SlotExtraction.value`. A model
+    skipping an optional field is the failure mode that argument warns about,
+    but here skipping it *is* the correct answer for almost every turn: it
+    means "unchanged", and the cost of a miss is one turn in the previous
+    language rather than a dropped answer."""
 
 
 class FinalSynthesis(BaseModel):

@@ -36,21 +36,15 @@ import voice  # noqa: F401
 
 django.setup()
 
-from asgiref.sync import sync_to_async  # noqa: E402
 from django.conf import settings  # noqa: E402
-from pipecat.frames.frames import TTSSpeakFrame  # noqa: E402
-from pipecat.pipeline.runner import PipelineRunner  # noqa: E402
 from pipecat.runner.run import main as runner_main  # noqa: E402
-from pipecat.transports.base_transport import TransportParams  # noqa: E402
-from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport  # noqa: E402
 
 from engine.registry import registry  # noqa: E402
 from engine.state import ConversationState, Message  # noqa: E402
 from engine.turn import TurnEngine  # noqa: E402
 from llm_providers.factory import get_llm_provider  # noqa: E402
-from persistence_django.models import Conversation  # noqa: E402
 from persistence_django.store import DjangoPersistenceStore  # noqa: E402
-from voice.pipeline import build_pipeline_worker, build_vad_analyzer  # noqa: E402
+from voice.session import run_call  # noqa: E402
 import workflows.employee_return.definition  # noqa: F401,E402  (registers the workflow)
 import workflows.internal_mobility.definition  # noqa: F401,E402
 
@@ -89,58 +83,15 @@ async def create_conversation(
     return outcome.new_state.conversation_id
 
 
-async def load_greeting_and_language(conversation_id: UUID) -> tuple[str, str]:
-    """The greeting is already the first stored message — the same one the chat
-    adapter renders. Speaking it here rather than generating a new one is what
-    makes a voice call and a chat session the same conversation.
-
-    The language comes back with it because Deepgram is configured per
-    pipeline, before any turn runs, so it has to be known before the pipeline
-    is built rather than read off state mid-call."""
-
-    @sync_to_async(thread_sensitive=True)
-    def _read() -> tuple[str, str]:
-        row = Conversation.objects.get(id=conversation_id)
-        message = row.messages.filter(role="agent").order_by("created_at", "id").first()
-        greeting = message.content if message else "Hello, thanks for taking this call."
-        return greeting, (row.context or {}).get("language", "en")
-
-    return await _read()
-
-
 async def bot(runner_args) -> None:
     """Entrypoint pipecat's development runner discovers and calls once a
-    browser connects. One invocation == one call."""
-    conversation_id = _CONVERSATION_ID
-    transport = SmallWebRTCTransport(
-        webrtc_connection=runner_args.webrtc_connection,
-        params=TransportParams(
-            audio_in_enabled=True,
-            audio_out_enabled=True,
-            vad_analyzer=build_vad_analyzer(),
-        ),
-    )
+    browser connects. One invocation == one call.
 
-    greeting, language = await load_greeting_and_language(conversation_id)
-    # The conversation owns its language, not the command line: continuing an
-    # existing conversation ignores --language rather than half-switching it
-    # (the greeting was already written and stored in the original language).
-    # Logged because a silent mismatch between what you typed and what the call
-    # speaks is baffling to debug live.
-    logger.info("conversation %s runs in %r", conversation_id, language)
-    worker = build_pipeline_worker(transport, conversation_id, language=language)
-
-    @transport.event_handler("on_client_connected")
-    async def _on_connected(_transport, _client):
-        logger.info("client connected; speaking greeting for %s", conversation_id)
-        await worker.queue_frames([TTSSpeakFrame(greeting)])
-
-    @transport.event_handler("on_client_disconnected")
-    async def _on_disconnected(_transport, _client):
-        logger.info("client disconnected")
-        await worker.cancel()
-
-    await PipelineRunner(handle_sigint=True).run(worker)
+    The call itself is `voice/session.py::run_call`, shared with the app's own
+    voice UI, so the playground and the product are the same conversation in
+    the same pipeline — this file only differs in how the connection arrives
+    and in owning Ctrl-C, which the web server owns in the other path."""
+    await run_call(runner_args.webrtc_connection, _CONVERSATION_ID, handle_sigint=True)
 
 
 RUNNER_PORT = 7860

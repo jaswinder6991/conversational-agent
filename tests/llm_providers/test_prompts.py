@@ -122,7 +122,7 @@ def test_extraction_prompt_keeps_values_normalised_across_languages(tiny_workflo
     why they need an accommodation would put words in their mouth on a record
     about them."""
     prompt = build_extraction_system_prompt(tiny_workflow, tiny_workflow.slots, language="es")
-    assert "speaking Spanish" in prompt
+    assert "held in Spanish" in prompt
     assert "an ISO date is an ISO date" in prompt
     assert "do not translate them" in prompt
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import AsyncIterator, Protocol
 
-from engine.schema import FinalSynthesis, KnownSlot, SlotExtraction
+from engine.schema import FinalSynthesis, KnownSlot, SlotExtractions
 from engine.state import ConversationState, Message
 from engine.workflow import DEFAULT_LANGUAGE, SlotDefinition, WorkflowDefinition
 
@@ -53,9 +53,13 @@ class LLMProvider(Protocol):
         known_slots: list[KnownSlot],
         workflow: WorkflowDefinition,
         language: str = DEFAULT_LANGUAGE,
-    ) -> list[SlotExtraction]:
+    ) -> SlotExtractions:
         """Structured extraction over the same transcript. Off the critical
-        path — a caller may run this concurrently with, or after, the reply."""
+        path — a caller may run this concurrently with, or after, the reply.
+
+        Returns the whole container rather than just its list of slots: a turn
+        can also report that the conversation's language changed, which is
+        state about the conversation rather than about any one slot."""
         ...
 
     async def generate_final_synthesis(

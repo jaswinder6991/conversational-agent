@@ -93,29 +93,54 @@ def _deepgram_settings(language: str = DEFAULT_LANGUAGE) -> DeepgramSTTSettings:
     several turns and the agent answered stale fragments mid-sentence.
 
     If the agent still feels like it cuts in early, the setting to change is
-    the VAD's stop threshold in `build_vad_analyzer`, not these."""
+    the VAD's stop threshold in `build_vad_analyzer`, not these.
+
+    `endpointing` is 100 rather than 300 because that is what Deepgram
+    recommends for code-switching, and it costs nothing here for the reason
+    above — these finals are fragments to accumulate, not turns."""
     return DeepgramSTTSettings(
         model=settings.DEEPGRAM_MODEL,
         language=deepgram_language(language),
         smart_format=True,
         punctuate=True,
         interim_results=True,
-        endpointing=300,
+        endpointing=100,
         utterance_end_ms=1200,
     )
 
 
-_DEEPGRAM_LANGUAGES = {"en": "en-US", "es": "es"}
-"""Conversation language -> Deepgram language code.
+MULTILINGUAL = "multi"
+"""Deepgram's code-switching mode, and what this pipeline uses by default.
 
-Deepgram wants a locale for English and a bare code for Spanish, and nova-3
-supports both directly, so this is a lookup rather than a model switch. An
-unmapped language is passed through unchanged: Deepgram rejects a code it does
-not know, which is a better failure than silently transcribing the wrong
-language."""
+The alternative is pinning STT to the language the conversation started in,
+which sounds harmless and is not: a caller greeted in English who answers in
+Spanish is then transcribed as *garbage* rather than merely answered in the
+wrong language, and the engine extracts nothing from the noise. `multi` on
+nova-3 covers English, Spanish, French, German, Hindi, Russian, Portuguese,
+Japanese, Italian and Dutch, and switches within an utterance.
+
+It is what makes mid-call language switching work at all. The other two halves
+were already in place: ElevenLabs `eleven_flash_v2_5` is multilingual, so the
+same voice speaks either language with no reconfiguration, and the reply prompt
+is rebuilt every turn from `context["language"]`. STT was the only piece fixed
+for the life of the pipeline, because Deepgram is configured once when the
+pipeline is built and a call cannot rebuild it mid-stream.
+
+Set `DEEPGRAM_LANGUAGE_MODE=fixed` to pin it instead. Worth doing if a
+deployment is genuinely single-language and wants the small accuracy edge a
+dedicated model has over the multilingual one."""
+
+_DEEPGRAM_LANGUAGES = {"en": "en-US", "es": "es"}
+"""Conversation language -> Deepgram language code, for pinned mode.
+
+Deepgram wants a locale for English and a bare code for Spanish. An unmapped
+language is passed through unchanged: Deepgram rejects a code it does not know,
+which is a better failure than silently transcribing the wrong language."""
 
 
 def deepgram_language(language: str) -> str:
+    if settings.DEEPGRAM_LANGUAGE_MODE != "fixed":
+        return MULTILINGUAL
     return _DEEPGRAM_LANGUAGES.get(language, language)
 
 

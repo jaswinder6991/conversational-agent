@@ -4,7 +4,7 @@ from collections.abc import Callable
 from typing import AsyncIterator
 
 from engine.exceptions import LLMFailure
-from engine.schema import FinalSynthesis, KnownSlot, SlotExtraction
+from engine.schema import FinalSynthesis, KnownSlot, SlotExtraction, SlotExtractions
 from engine.state import Message
 from engine.workflow import SlotDefinition, WorkflowDefinition
 
@@ -23,9 +23,13 @@ class TurnScript:
         extractions: list[SlotExtraction] | None = None,
         reply_error: LLMFailure | None = None,
         extraction_error: LLMFailure | None = None,
+        language: str | None = None,
     ) -> None:
         self.agent_message = agent_message
         self.extractions = list(extractions or [])
+        # A scripted language switch: what a real model reports when the user
+        # starts speaking another one. None means "unchanged", the usual case.
+        self.language = language
         self.reply_error = reply_error
         self.extraction_error = extraction_error
 
@@ -106,12 +110,12 @@ class ScriptedFakeLLMProvider:
         known_slots: list[KnownSlot] | None = None,
         workflow: WorkflowDefinition,
         language: str = "en",
-    ) -> list[SlotExtraction]:
+    ) -> SlotExtractions:
         self._record("extract_slots", transcript, open_slots, known_slots, language)
         turn = self._turn_for("extract_slots", transcript, open_slots)
         if turn.extraction_error is not None:
             raise turn.extraction_error
-        return list(turn.extractions)
+        return SlotExtractions(slot_extractions=list(turn.extractions), language=turn.language)
 
     async def generate_final_synthesis(
         self,

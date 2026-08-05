@@ -81,27 +81,46 @@ def _stt_language(worker) -> str:
     return stt._settings.language
 
 
-def test_deepgram_language_codes_are_mapped_not_passed_raw():
-    """Deepgram wants a locale for English and a bare code for Spanish. An
-    unmapped language is passed through so Deepgram rejects it loudly, rather
-    than being silently replaced with English and transcribing the wrong
-    language into a record nobody re-reads."""
+def test_speech_to_text_is_multilingual_by_default(settings):
+    """Pinning STT to the language a call started in is what breaks mid-call
+    switching, and it fails worse than it sounds: a caller greeted in English
+    who answers in Spanish is transcribed as *garbage*, not merely answered in
+    the wrong language, so the engine extracts nothing from the noise."""
     from voice.pipeline import deepgram_language
 
+    settings.DEEPGRAM_LANGUAGE_MODE = "multi"
+    assert deepgram_language("en") == "multi"
+    assert deepgram_language("es") == "multi"
+
+
+def test_pinned_mode_maps_codes_rather_than_passing_them_raw(settings):
+    """A single-language deployment can still pin STT for the small accuracy
+    edge a dedicated model has. Deepgram wants a locale for English and a bare
+    code for Spanish; an unmapped language is passed through so Deepgram
+    rejects it loudly, rather than being silently replaced with English and
+    transcribing the wrong language into a record nobody re-reads."""
+    from voice.pipeline import deepgram_language
+
+    settings.DEEPGRAM_LANGUAGE_MODE = "fixed"
     assert deepgram_language("en") == "en-US"
     assert deepgram_language("es") == "es"
     assert deepgram_language("pt-BR") == "pt-BR"
 
 
-def test_a_spanish_conversation_configures_spanish_stt(settings):
+def test_the_conversation_language_reaches_the_pipeline(settings):
     """The language is read from the conversation *before* the pipeline is
-    built (`voice/bot.py::load_greeting_and_language`), because Deepgram is
+    built (`voice/session.py::load_greeting_and_language`), because Deepgram is
     configured once per call rather than per turn. Nothing else asserts that
     plumbing, and the last time a value silently failed to reach this pipeline
-    the bot transcribed and never replied."""
+    the bot transcribed and never replied.
+
+    Asserted in pinned mode because that is the mode where the value is still
+    visible on the STT service; in multilingual mode it is deliberately not,
+    which is the point of the mode."""
     settings.DEEPGRAM_API_KEY = "test"
     settings.ELEVENLABS_API_KEY = "test"
     settings.OPENROUTER_API_KEY = "test"
+    settings.DEEPGRAM_LANGUAGE_MODE = "fixed"
 
     assert _stt_language(_build_worker("es")) == "es"
     assert _stt_language(_build_worker("en")) == "en-US"

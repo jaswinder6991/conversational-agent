@@ -109,7 +109,7 @@ class OpenRouterLLMProvider:
         known_slots: list[KnownSlot],
         workflow: WorkflowDefinition,
         language: str = DEFAULT_LANGUAGE,
-    ) -> list[SlotExtraction]:
+    ) -> SlotExtractions:
         """Still a forced tool call — left optional, smaller models skip it
         entirely. Off the critical path, so forcing it costs no perceived
         latency."""
@@ -118,7 +118,7 @@ class OpenRouterLLMProvider:
         )
         arguments = await self._call_tool(messages, _EXTRACTION_TOOL, "submit_slot_extractions")
         try:
-            return SlotExtractions.model_validate(arguments).slot_extractions
+            return SlotExtractions.model_validate(arguments)
         except ValidationError as exc:
             raise LLMFailure(f"malformed slot extractions from model: {exc}") from exc
 

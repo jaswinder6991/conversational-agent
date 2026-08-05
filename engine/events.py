@@ -16,6 +16,7 @@ class EventType(str, Enum):
     SLOT_NOT_APPLICABLE = "slot_not_applicable"
     LLM_RETRY = "llm_retry"
     LLM_ERROR = "llm_error"
+    LANGUAGE_CHANGED = "language_changed"
     CONVERSATION_COMPLETED = "conversation_completed"
     FINAL_SYNTHESIS_FAILED = "final_synthesis_failed"
 

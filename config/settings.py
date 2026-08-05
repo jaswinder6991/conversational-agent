@@ -103,6 +103,11 @@ ELEVENLABS_VOICE_ID = os.environ.get("ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMa
 # flash models trade a little quality for latency, which is the right trade
 # inside a live call.
 ELEVENLABS_MODEL = os.environ.get("ELEVENLABS_MODEL", "eleven_flash_v2_5")
+
+# 'multi' (default) or 'fixed'. See voice/pipeline.py::MULTILINGUAL — 'multi'
+# is what lets a caller switch language mid-call; 'fixed' pins speech-to-text
+# to the language the conversation started in.
+DEEPGRAM_LANGUAGE_MODE = os.environ.get("DEEPGRAM_LANGUAGE_MODE", "multi")
 # Silence (seconds) before VAD calls the end of a turn. Silero's own default is
 # 0.2, which cuts people off mid-sentence when they pause to work out a date.
 VOICE_VAD_STOP_SECS = float(os.environ.get("VOICE_VAD_STOP_SECS", "0.8"))

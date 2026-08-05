@@ -116,9 +116,13 @@ def build_extraction_system_prompt(
     )
     return (
         f"{workflow.objective}\n\n"
-        f"The user is speaking {_language_name(language)}. Dates and yes/no answers are "
-        "normalised regardless of language — an ISO date is an ISO date, and 'sí' is "
-        "true. Free-text values stay in the user's own words; do not translate them.\n\n"
+        f"The conversation is being held in {_language_name(language)}. Dates and yes/no "
+        "answers are normalised regardless of language — an ISO date is an ISO date, and "
+        "'sí' is true. Free-text values stay in the user's own words; do not translate "
+        "them.\n\n"
+        "If the user has switched to a different language, or asked you to switch, set "
+        "the tool's `language` field to the new ISO 639-1 code. Leave it out otherwise — "
+        "a single foreign word or a name is not a switch.\n\n"
         f"{_today_block(today)}\n\n"
         "Your only job right now is to record what the user's latest message told you. "
         "Do not write a reply — another call handles that.\n\n"

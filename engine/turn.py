@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Awaitable, Callable
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from engine.events import ConversationEvent, EventType
 from engine.llm import LLMProvider
-from engine.schema import KnownSlot, SlotExtraction
+from engine.schema import KnownSlot, SlotExtraction, SlotExtractions
 from engine.state import ConversationState, Message, SlotState, SlotStatus
 from engine.workflow import DEFAULT_LANGUAGE, SlotDefinition, WorkflowDefinition
+
+logger = logging.getLogger(__name__)
 
 
 ReplyChunkHandler = Callable[[str], Awaitable[None]]
@@ -168,17 +171,29 @@ class TurnEngine:
         self,
         plan: TurnPlan,
         workflow: WorkflowDefinition,
-        extractions: list[SlotExtraction],
+        extractions: SlotExtractions | list[SlotExtraction],
         agent_message: str,
     ) -> TurnOutcome:
         """Step 2 of a turn: fold what the model extracted back into state.
 
         Safe to call after the reply has already been spoken — the extraction
         only ever affects which slots are open *next* turn, never what was just
-        said. That is what lets voice put this off the critical path."""
+        said. That is what lets voice put this off the critical path.
+
+        A bare list is still accepted so a caller that only cares about slots
+        (and most tests) need not build a container."""
+        if isinstance(extractions, SlotExtractions):
+            reported_language = extractions.language
+            extractions = extractions.slot_extractions
+        else:
+            reported_language = None
+
         state = plan.state
         slot_defs = workflow.slot_map()
         events = list(plan.events)
+
+        if reported_language:
+            events.extend(self._apply_language(state, reported_language))
 
         # Slots stay revisable even once FILLED/DEFERRED — a user correcting an
         # earlier answer (e.g. a revised return date) or giving a late answer
@@ -315,6 +330,34 @@ class TurnEngine:
     ) -> list[SlotDefinition]:
         open_statuses = (SlotStatus.OPEN, SlotStatus.NEEDS_CLARIFICATION)
         return [slot_def for slot_def in workflow.slots if state.slots[slot_def.name].status in open_statuses]
+
+    def _apply_language(
+        self, state: ConversationState, language: str
+    ) -> list[ConversationEvent]:
+        """Persist a language the user switched to mid-conversation.
+
+        The reply for *this* turn is already in the new language without any of
+        this — the reply prompt tells the model to follow whoever it is talking
+        to, and it does. What this adds is memory. Extraction runs concurrently
+        with the reply, so by the time we get here the sentence has been said;
+        recording it is what stops the *next* turn reverting, and chat has no
+        other memory between requests, so without it a switch survives exactly
+        one turn and then evaporates on reload.
+
+        Written to `context` rather than to a slot: it is a property of the
+        conversation, not an answer the workflow asked for."""
+        previous = state.context.get("language", DEFAULT_LANGUAGE)
+        if language == previous:
+            return []
+        state.context["language"] = language
+        logger.info("conversation language changed %r -> %r", previous, language)
+        return [
+            self._event(
+                state,
+                EventType.LANGUAGE_CHANGED,
+                detail={"from": previous, "to": language},
+            )
+        ]
 
     def _sync_relevance(
         self, state: ConversationState, workflow: WorkflowDefinition
