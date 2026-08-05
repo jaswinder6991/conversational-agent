@@ -65,7 +65,7 @@ Everything in `.env.example` — nothing configurable lives outside it. Only one
 |---|---|---|---|
 | `OPENROUTER_API_KEY` | **Yes** | *(empty)* | OpenRouter API key. Required — there is no keyless mode. |
 | `LLM_PROVIDER` | No | `openrouter` | The only supported value. The seam exists so a second provider is a config change; an unknown value fails loudly at startup rather than silently degrading. |
-| `OPENROUTER_MODEL` | No | `deepseek/deepseek-v4-flash` | Any tool-calling-capable OpenRouter model id — swapping this is a config change, not a code change. |
+| `OPENROUTER_MODEL` | No | `anthropic/claude-haiku-4.5` | Any tool-calling-capable OpenRouter model id — swapping this is a config change, not a code change. Chosen by measurement, not preference; see design decisions. |
 | `DEEPGRAM_API_KEY` | Voice only | *(empty)* | Speech-to-text. Not read by any Django view. |
 | `ELEVENLABS_API_KEY` | Voice only | *(empty)* | Text-to-speech. |
 | `DEEPGRAM_MODEL` | No | `nova-3` | |
@@ -270,7 +270,18 @@ Built here, and the reason the two are separable:
 - **The engine and persistence store are async.** A live voice pipeline drives the engine from inside an event loop, where a synchronous vendor SDK blocks audio input and TTS, and where Django refuses synchronous ORM calls outright. The Django adapter wraps its own sync bodies with `sync_to_async`; the views stay sync and bridge with `async_to_sync`. Timeouts are explicit (`LLM_TIMEOUT_SECONDS`) rather than inherited from the SDK's 600s default.
 - **`PersistenceStore` is a deliberately narrow Protocol**, not a generic repository over Django's ORM (which is already an abstraction). It exists so the engine can run with zero DB using `InMemoryPersistenceStore`, and so the thread-hopping needed to touch the ORM from an event loop stays inside the Django adapter — a generic CRUD layer wouldn't earn its keep.
 - **No `VoiceProvider` interface exists.** Pipecat's `DeepgramSTTService` / `ElevenLabsTTSService` already are that abstraction, and swapping either is a one-line change in `voice/pipeline.py`. A second interface wrapping them would have exactly one implementation.
-- **LLM provider is OpenRouter**, not a single vendor, specifically so the model is a config change (`OPENROUTER_MODEL`), not a code change — the real payoff of "LLM provider abstraction," not just an unused seam. That payoff is not hypothetical: structured-extraction reliability varies noticeably by model on an identical prompt, so being able to swap one is a real operational lever. Two quick spot checks (n=5 each, one fixed transcript — anecdote, not a benchmark) had the default flash model extract every open slot correctly 3 times out of 5, against 5/5 for a larger model; the misses were consistently a slot dropped from a multi-fact answer, never a wrong value. The engine absorbs that — a slot that isn't extracted stays `OPEN` and gets asked again, so the cost is an extra turn, not bad data. Still, that gap is worth measuring properly rather than eyeballing; see "Description of potential improvements" on evals.
+- **LLM provider is OpenRouter**, not a single vendor, specifically so the model is a config change (`OPENROUTER_MODEL`), not a code change — the real payoff of "LLM provider abstraction," not just an unused seam. That payoff is not hypothetical; it is the single highest-impact change made to this project, and it was one line. Six tool-calling models were run against an identical transcript and the real prompts, measuring time-to-first-token (what a caller waits before hearing anything), extraction latency (what a chat user waits, because a turn is persisted only once extraction resolves) and extraction accuracy:
+
+  | model | TTFT (median) | extraction (median) | extraction (max) | slots correct |
+  |---|---|---|---|---|
+  | `anthropic/claude-haiku-4.5` | **0.91s** | **1.78s** | 2.05s | 9/9 |
+  | `deepseek/deepseek-v4-flash` | 3.63s | 35.05s | 37.08s | 9/9 |
+  | `google/gemini-3.6-flash` | — | — | — | *malformed tool call* |
+  | `google/gemini-3.5-flash-lite` | — | — | — | *malformed tool call* |
+  | `openai/gpt-oss-120b` | — | — | — | *malformed tool call* |
+  | `qwen/qwen3.7-flash` | — | — | — | *provider error* |
+
+  Same prompts, same transcript, same code: 4× on time-to-first-token and roughly 20× on extraction, for a change to one environment variable. Three of the six could not produce a valid extraction against the tool schema at all, which is the concrete argument for `SlotExtraction.value` being a typed, required field rather than `Any` — models differ enormously in how carefully they fill a schema, and the strict one fails loudly instead of returning something that looks fine and isn't. This is a small sample on one transcript and it is not an eval harness; see "Description of potential improvements" for the version that would actually rank models.
 - **Slot order comes from the workflow definition, never from `state.slots`.** `ConversationState.slots` is a plain dict, and Postgres **JSONB does not preserve object key insertion order** — it reorders keys internally. Inferring "which slot to ask about next" from dict order passes every engine-level test (they use an in-memory store) and then breaks silently once conversations round-trip through Postgres. Order is always derived from `WorkflowDefinition.slots`, which is stable Python source order — see `TurnEngine._open_slots_in_declared_order` and the regression test `test_open_slots_are_ordered_by_workflow_declaration_not_dict_order`.
 
 ## Testing
