@@ -33,6 +33,9 @@ if lsof -ti:"$PORT" >/dev/null 2>&1; then
     lsof -ti:$PORT | xargs kill -9"
 fi
 
+docker info >/dev/null 2>&1 || die "the Docker daemon isn't running — start Docker Desktop and try again.
+(Or point POSTGRES_HOST/POSTGRES_PORT at a Postgres you're running yourself.)"
+
 step "› starting postgres"
 docker compose up -d db >/dev/null
 
