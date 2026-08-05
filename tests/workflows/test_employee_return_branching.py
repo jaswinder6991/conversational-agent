@@ -1,0 +1,384 @@
+from __future__ import annotations
+
+from datetime import date
+
+from engine.events import EventType
+from engine.exceptions import LLMFailure
+from engine.schema import FinalSynthesis, SlotExtraction
+from engine.state import SlotStatus
+from llm_providers.fake_provider import ScriptedFakeLLMProvider, TurnScript
+from tests.workflows.conftest import make_engine, make_finalizer, msg
+
+TRANSCRIPT_SEED = [msg("agent", "Hi David, this is an automated check-in ahead of your return to work.")]
+
+
+def _answer(slot_name, value):
+    return SlotExtraction(slot_name=slot_name, value=value, resolution="answered")
+
+
+def _unresolved(slot_name):
+    return SlotExtraction(slot_name=slot_name, value=None, resolution="unresolved")
+
+
+def _refused(slot_name):
+    return SlotExtraction(slot_name=slot_name, value=None, resolution="refused")
+
+
+# 1. Happy path -----------------------------------------------------------------
+
+
+async def test_happy_path_all_slots_filled_in_one_turn(workflow, initial_state):
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(agent_message="Perfect, thanks David — that's everything!", extractions=[
+                    _answer("availability_confirmed", True),
+                    _answer("return_date", "2026-08-14"),
+                    _answer("medical_clearance", True),
+                    _answer("accommodation_needed", False),
+                    _answer("manager_callback_requested", False),
+                ])
+        ],
+        final_synthesis=FinalSynthesis(
+            conversation_summary="David confirmed his return on schedule, cleared, no accommodations needed.",
+            sentiment="positive",
+        ),
+    )
+    engine = make_engine(fake)
+    outcome = await engine.handle_turn(initial_state, workflow, TRANSCRIPT_SEED + [msg("user", "all good")])
+
+    assert outcome.is_complete is True
+    filled_slots = {e.slot_name for e in outcome.events if e.event_type == EventType.SLOT_FILLED}
+    assert filled_slots == {
+        "availability_confirmed",
+        "return_date",
+        "medical_clearance",
+        "accommodation_needed",
+        "manager_callback_requested",
+    }
+    assert outcome.new_state.slots["accommodation_details"].status == SlotStatus.NOT_APPLICABLE
+
+    output = (await make_finalizer(fake).finalize(outcome.new_state, workflow, TRANSCRIPT_SEED)).output
+    assert output["employee_name"] == "David"
+    assert output["return_status"] == "scheduled"
+    assert output["return_date"] == "2026-08-14"
+    assert output["medical_clearance"] is True
+    assert output["requires_accommodation"] is False
+    assert output["accommodation_details"] is None
+    assert output["manager_follow_up"] is False
+    assert output["sentiment"] == "positive"
+
+
+# 2. Delayed return ---------------------------------------------------------------
+
+
+async def test_delayed_return_is_a_re_fill_not_a_new_slot(workflow, initial_state):
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(agent_message="Got it — and would you like your manager to call you back?", extractions=[
+                    _answer("availability_confirmed", True),
+                    _answer("return_date", "2026-08-14"),
+                    _answer("medical_clearance", True),
+                    _answer("accommodation_needed", False),
+                    _unresolved("manager_callback_requested"),
+                ]),
+            TurnScript(agent_message="Understood, noted the new date. Thanks David!", extractions=[
+                    _answer("return_date", "2026-08-28"),
+                    _answer("manager_callback_requested", False),
+                ]),
+        ]
+    )
+    engine = make_engine(fake)
+
+    outcome1 = await engine.handle_turn(initial_state, workflow, TRANSCRIPT_SEED + [msg("user", "not sure yet")])
+    assert outcome1.is_complete is False
+    assert outcome1.new_state.slots["return_date"].value == date(2026, 8, 14)
+
+    outcome2 = await engine.handle_turn(
+        outcome1.new_state, workflow, TRANSCRIPT_SEED + [msg("user", "actually it's pushed to Aug 28, no callback needed")]
+    )
+    assert outcome2.is_complete is True
+    assert outcome2.new_state.slots["return_date"].value == date(2026, 8, 28)
+
+    return_date_fills = [
+        e for e in outcome1.events + outcome2.events
+        if e.event_type == EventType.SLOT_FILLED and e.slot_name == "return_date"
+    ]
+    assert len(return_date_fills) == 2
+
+    output = (await make_finalizer(fake).finalize(outcome2.new_state, workflow, TRANSCRIPT_SEED)).output
+    assert output["return_status"] == "delayed"
+    assert output["return_date"] == "2026-08-28"
+
+
+# 3. Not medically cleared --------------------------------------------------------
+
+
+async def test_not_medically_cleared_flags_manager_follow_up_regardless_of_callback(workflow, initial_state):
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(agent_message="Thanks for letting us know, David.", extractions=[
+                    _answer("availability_confirmed", True),
+                    _answer("return_date", "2026-08-14"),
+                    _answer("medical_clearance", False),
+                    _answer("accommodation_needed", False),
+                    _answer("manager_callback_requested", False),
+                ])
+        ]
+    )
+    engine = make_engine(fake)
+    outcome = await engine.handle_turn(initial_state, workflow, TRANSCRIPT_SEED + [msg("user", "not cleared yet")])
+
+    assert outcome.is_complete is True
+    output = (await make_finalizer(fake).finalize(outcome.new_state, workflow, TRANSCRIPT_SEED)).output
+    assert output["medical_clearance"] is False
+    assert output["manager_follow_up"] is True  # not requested, but flagged anyway
+
+
+# 4a. Refusal mid-slot: immediate, no retry ---------------------------------------
+
+
+async def test_refusal_marks_refused_with_no_retry(workflow, initial_state):
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(agent_message="Got it — what accommodation would help?", extractions=[
+                    _answer("availability_confirmed", True),
+                    _answer("return_date", "2026-08-14"),
+                    _answer("medical_clearance", True),
+                    _answer("accommodation_needed", True),
+                    _answer("manager_callback_requested", True),
+                ]),
+            TurnScript(agent_message="No problem, we won't ask again.", extractions=[_refused("accommodation_details")]),
+        ]
+    )
+    engine = make_engine(fake)
+    outcome1 = await engine.handle_turn(initial_state, workflow, TRANSCRIPT_SEED + [msg("user", "yes I need help")])
+    assert outcome1.new_state.slots["accommodation_details"].status == SlotStatus.OPEN
+
+    outcome2 = await engine.handle_turn(
+        outcome1.new_state, workflow, TRANSCRIPT_SEED + [msg("user", "I'd rather not say")]
+    )
+    assert outcome2.new_state.slots["accommodation_details"].status == SlotStatus.REFUSED
+    assert outcome2.new_state.slots["accommodation_details"].attempts == 0
+    assert outcome2.is_complete is True
+
+
+# 4b. Topic change mid-slot: re-asked, not dropped --------------------------------
+
+
+async def test_topic_change_re_asks_instead_of_dropping_the_slot(workflow, initial_state):
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(
+                agent_message="No worries — before that, do you know when you'll be back?",
+                extractions=[
+                    _answer("availability_confirmed", True),
+                    _unresolved("return_date"),
+                    _answer("medical_clearance", True),
+                    _answer("accommodation_needed", False),
+                    _answer("manager_callback_requested", False),
+                ],
+            ),
+            TurnScript(agent_message="Great, thanks David!", extractions=[_answer("return_date", "2026-08-14")]),
+        ]
+    )
+    engine = make_engine(fake)
+    outcome1 = await engine.handle_turn(
+        initial_state, workflow, TRANSCRIPT_SEED + [msg("user", "actually, can we talk about my parking pass?")]
+    )
+    assert outcome1.new_state.slots["return_date"].status == SlotStatus.NEEDS_CLARIFICATION
+    assert outcome1.is_complete is False
+
+    outcome2 = await engine.handle_turn(outcome1.new_state, workflow, TRANSCRIPT_SEED + [msg("user", "sorry, Aug 14")])
+    assert outcome2.new_state.slots["return_date"].status == SlotStatus.FILLED
+    assert outcome2.is_complete is True
+
+
+# 5. Ambiguous / incomplete answer -> deferred, unknown status --------------------
+
+
+async def test_ambiguous_answer_defers_after_max_attempts(workflow, initial_state):
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(agent_message="Could you give me a rough date?", extractions=[
+                    _answer("availability_confirmed", True),
+                    _unresolved("return_date"),
+                    _answer("medical_clearance", True),
+                    _answer("accommodation_needed", False),
+                    _answer("manager_callback_requested", False),
+                ]),
+            TurnScript(agent_message="No worries, we'll follow up on the exact date later.", extractions=[_unresolved("return_date")]),
+        ]
+    )
+    engine = make_engine(fake, max_attempts_per_slot=2)
+    outcome1 = await engine.handle_turn(initial_state, workflow, TRANSCRIPT_SEED + [msg("user", "not sure")])
+    assert outcome1.new_state.slots["return_date"].status == SlotStatus.NEEDS_CLARIFICATION
+
+    outcome2 = await engine.handle_turn(outcome1.new_state, workflow, TRANSCRIPT_SEED + [msg("user", "still not sure")])
+    assert outcome2.new_state.slots["return_date"].status == SlotStatus.DEFERRED
+    assert outcome2.is_complete is True
+
+    output = (await make_finalizer(fake).finalize(outcome2.new_state, workflow, TRANSCRIPT_SEED)).output
+    assert output["return_status"] == "unknown"
+    assert output["return_date"] is None
+
+
+# 6. Simulated LLM failure ---------------------------------------------------------
+
+
+# Regression: state.slots is a plain dict, and Postgres JSONB does NOT
+# preserve object key insertion order (it reorders keys internally). A slot's
+# position must never be inferred from dict iteration order — only from
+# workflow.slots, which is always stable Python source order.
+
+
+async def test_open_slots_are_ordered_by_workflow_declaration_not_dict_order(workflow, initial_state):
+    from engine.state import SlotState
+
+    shuffled = dict(reversed(list(initial_state.slots.items()))) if initial_state.slots else {}
+    # Simulate what a JSONB round trip can produce: slots present in some
+    # order unrelated to workflow.slots (e.g. sorted by key length).
+    initial_state.slots = shuffled | {
+        slot.name: SlotState(name=slot.name) for slot in workflow.slots if slot.name not in shuffled
+    }
+    reordered = {name: initial_state.slots[name] for name in sorted(initial_state.slots, key=len)}
+    initial_state.slots = reordered
+
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[TurnScript(agent_message="...", extractions=[])]
+    )
+    engine = make_engine(fake)
+    await engine.handle_turn(initial_state, workflow, TRANSCRIPT_SEED + [msg("user", "hi")])
+
+    expected_order = [s.name for s in workflow.slots if s.name != "accommodation_details"]
+    actual_order = fake.calls[0]["open_slots"]
+    assert actual_order == expected_order
+
+
+# 7. Deferred yes/no slots must not collapse to a false negative -----------------
+
+
+async def test_deferred_accommodation_is_unknown_not_a_false_no(workflow, initial_state):
+    """Regression: a real run showed the LLM twice fail to classify a clear
+    "yes, I need accommodation for X" as answered, deferring the slot after
+    max attempts. build_output() used to coerce that deferred/never-resolved
+    state to False via bool(None), making it indistinguishable from an
+    explicit "no" — hiding exactly the case HR most needs to see."""
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(agent_message="Sorry, could you clarify if you'll need any accommodation?", extractions=[
+                    _answer("availability_confirmed", True),
+                    _answer("return_date", "2026-08-14"),
+                    _answer("medical_clearance", True),
+                    _unresolved("accommodation_needed"),
+                    _answer("manager_callback_requested", False),
+                ]),
+            TurnScript(agent_message="No worries, we'll follow up on that separately.", extractions=[_unresolved("accommodation_needed")]),
+        ]
+    )
+    engine = make_engine(fake, max_attempts_per_slot=2)
+    outcome1 = await engine.handle_turn(
+        initial_state, workflow, TRANSCRIPT_SEED + [msg("user", "yes, I can't stand for long periods")]
+    )
+    outcome2 = await engine.handle_turn(
+        outcome1.new_state, workflow, TRANSCRIPT_SEED + [msg("user", "not sure how to answer that")]
+    )
+    assert outcome2.new_state.slots["accommodation_needed"].status == SlotStatus.DEFERRED
+    assert outcome2.is_complete is True
+
+    output = (await make_finalizer(fake).finalize(outcome2.new_state, workflow, TRANSCRIPT_SEED)).output
+    assert output["requires_accommodation"] is None
+    assert output["accommodation_details"] is None
+    assert output["manager_follow_up"] is True
+
+
+async def test_deferred_medical_clearance_is_unknown_and_flags_follow_up(workflow, initial_state):
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(agent_message="Could you confirm your medical clearance status?", extractions=[
+                    _answer("availability_confirmed", True),
+                    _answer("return_date", "2026-08-14"),
+                    _unresolved("medical_clearance"),
+                    _answer("accommodation_needed", False),
+                    _answer("manager_callback_requested", False),
+                ]),
+            TurnScript(agent_message="No worries, we'll follow up on that separately.", extractions=[_unresolved("medical_clearance")]),
+        ]
+    )
+    engine = make_engine(fake, max_attempts_per_slot=2)
+    outcome1 = await engine.handle_turn(initial_state, workflow, TRANSCRIPT_SEED + [msg("user", "hmm not sure")])
+    outcome2 = await engine.handle_turn(outcome1.new_state, workflow, TRANSCRIPT_SEED + [msg("user", "still not sure")])
+    assert outcome2.new_state.slots["medical_clearance"].status == SlotStatus.DEFERRED
+    assert outcome2.is_complete is True
+
+    output = (await make_finalizer(fake).finalize(outcome2.new_state, workflow, TRANSCRIPT_SEED)).output
+    assert output["medical_clearance"] is None
+    assert output["manager_follow_up"] is True
+
+
+async def test_llm_failure_recovers_on_next_turn(workflow, initial_state):
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(reply_error=LLMFailure("upstream 503")),
+            TurnScript(agent_message="Thanks David!", extractions=[
+                    _answer("availability_confirmed", True),
+                    _answer("return_date", "2026-08-14"),
+                    _answer("medical_clearance", True),
+                    _answer("accommodation_needed", False),
+                    _answer("manager_callback_requested", False),
+                ]),
+        ]
+    )
+    engine = make_engine(fake)
+
+    outcome1 = await engine.handle_turn(initial_state, workflow, TRANSCRIPT_SEED + [msg("user", "hi")])
+    assert outcome1.is_complete is False
+    event_types = [e.event_type for e in outcome1.events]
+    assert EventType.LLM_ERROR in event_types
+    assert EventType.LLM_RETRY in event_types
+    assert all(s.status == SlotStatus.OPEN for name, s in outcome1.new_state.slots.items() if name != "accommodation_details")
+
+    outcome2 = await engine.handle_turn(outcome1.new_state, workflow, TRANSCRIPT_SEED + [msg("user", "hi, all good")])
+    assert outcome2.is_complete is True
+
+
+# 11. Multi-fact answer across a branch -------------------------------------------
+
+
+async def test_one_utterance_can_answer_a_gating_slot_and_the_slot_it_gates(workflow, initial_state):
+    """"Yes, I can't stand for long periods" answers accommodation_needed AND
+    gives accommodation_details — but details is NOT_APPLICABLE until needed
+    lands, both inside the same turn. Dropping the second half would re-ask
+    something the employee already answered, which is exactly the behaviour the
+    README cites when it argues against a node-graph framework."""
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(
+                agent_message="Got it, I'll note that down.",
+                extractions=[
+                    _answer("availability_confirmed", True),
+                    _answer("return_date", "2026-08-14"),
+                    _answer("medical_clearance", True),
+                    _answer("accommodation_needed", True),
+                    _answer("accommodation_details", "avoid prolonged standing"),
+                    _answer("manager_callback_requested", False),
+                ],
+            )
+        ],
+        final_synthesis=FinalSynthesis(
+            conversation_summary="David returns on schedule and needs to avoid prolonged standing.",
+            sentiment="neutral",
+        ),
+    )
+    outcome = await make_engine(fake).handle_turn(
+        initial_state,
+        workflow,
+        TRANSCRIPT_SEED + [msg("user", "yes, though I can't stand for long periods")],
+    )
+
+    assert outcome.new_state.slots["accommodation_details"].status == SlotStatus.FILLED
+    assert outcome.is_complete is True
+
+    output = (await make_finalizer(fake).finalize(outcome.new_state, workflow, TRANSCRIPT_SEED)).output
+    assert output["requires_accommodation"] is True
+    assert output["accommodation_details"] == "avoid prolonged standing"
+    assert output["manager_follow_up"] is True
