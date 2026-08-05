@@ -69,6 +69,7 @@ Everything in `.env.example` — nothing configurable lives outside it. Only one
 | `DEEPGRAM_API_KEY` | Voice only | *(empty)* | Speech-to-text. Not read by any Django view. |
 | `ELEVENLABS_API_KEY` | Voice only | *(empty)* | Text-to-speech. |
 | `DEEPGRAM_MODEL` | No | `nova-3` | |
+| `DEEPGRAM_LANGUAGE_MODE` | No | `multi` | `multi` transcribes any of nova-3's ten multilingual languages and switches within an utterance, which is what lets a caller change language mid-call. `fixed` pins speech-to-text to the language the conversation started in. |
 | `ELEVENLABS_VOICE_ID` / `ELEVENLABS_MODEL` | No | Sarah / `eleven_flash_v2_5` | Voice ids are per-account — `python -m voice.preflight` lists yours. A flash model trades a little quality for latency, the right trade inside a live call. |
 | `LLM_TIMEOUT_SECONDS` | No | `30` | Per-call timeout. The SDK default is 600s, which is survivable for text and fatal on a live call. |
 | `VOICE_VAD_STOP_SECS` | No | `0.8` | Silence before VAD calls the end of a turn. Silero's own default is 0.2s, which cuts people off mid-sentence. Lower is snappier, higher is less interrupt-y. |
@@ -77,11 +78,11 @@ Everything in `.env.example` — nothing configurable lives outside it. Only one
 | `DJANGO_DEBUG` | No | `true` | Django debug mode. |
 | `DJANGO_ALLOWED_HOSTS` | Only if not using `docker compose`/`localhost` | `*` | Django `ALLOWED_HOSTS`, comma-separated. |
 | `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` | No | `employee_return` / `employee_return` / `employee_return` | Match between `db` and `web` services automatically via `docker-compose.yml`; only matters if you're pointing at a different Postgres instance. |
-| `POSTGRES_HOST` / `POSTGRES_PORT` | No | `localhost` / `5432` | `localhost` so host-run processes (pytest, `voice/bot.py`, `voice/preflight.py`) reach the compose-managed Postgres. `docker-compose.yml` overrides it with the `db` service name inside the web container, so one value works for both. |
+| `POSTGRES_HOST` / `POSTGRES_PORT` | No | `localhost` / `5432` | `localhost` so host-run processes (pytest, `run.sh`, `voice/preflight.py`) reach the compose-managed Postgres. `docker-compose.yml` overrides it with the `db` service name inside the web container, so one value works for both. |
 
-Language is **not** in this table on purpose: it is per conversation, not per deployment (`context["language"]`, set by `--language` or `?language=`), because two employees of the same company do not necessarily share one.
+The conversation *language* is not in this table on purpose: it is per conversation rather than per deployment (`context["language"]`), because two employees of the same company do not necessarily share one — and it can change while the conversation is happening. Only the speech-to-text mode above is a deployment choice.
 
-The text path needs only `OPENROUTER_API_KEY`. The Deepgram and ElevenLabs keys are read exclusively by `voice/bot.py`, which runs as its own process — no Django view touches them.
+The text path needs only `OPENROUTER_API_KEY`. The Deepgram and ElevenLabs keys are read only when a call starts (`voice/pipeline.py`) — no Django view touches them, so chat runs fully without them.
 
 ## System architecture overview
 
@@ -113,13 +114,15 @@ The text path needs only `OPENROUTER_API_KEY`. The Deepgram and ElevenLabs keys 
 
 ### Where the code runs
 
-Three entry points, and only two of them go through Django's `manage.py`:
-
 | Command | What it starts |
 |---|---|
-| `manage.py runserver` | The web server. `config/urls.py` → `chat/urls.py` → `chat/views.py`. |
+| `./run.sh` → `uvicorn app:application` | The application. `app.py` is a FastAPI app that owns `/api/offer` (WebRTC signalling) and mounts Django underneath it, so chat, voice and the admin are one process on one port. |
 | `manage.py seed_demo_conversation` | A custom management command (`persistence_django/management/commands/`) that creates one conversation and prints its URL. |
-| `python -m voice.bot` | A standalone process per call. It calls `django.setup()` itself rather than going through `manage.py`. |
+| `python -m voice.bot` | One call in a standalone process, against pipecat's development playground. Not needed to use the app — kept as a debugging surface, and as the shape production would actually take (see "Scaling"). |
+
+`manage.py runserver` still works but serves only the Django half: `/api/offer` is a FastAPI route, so a voice call started under `runserver` gets a 404 from the signalling endpoint.
+
+A call is the same call either way. `voice/session.py::run_call` builds the transport, pipeline and greeting; `voice/server.py` and `voice/bot.py` differ only in how the connection arrives and in which of them owns Ctrl-C.
 
 Workflows register themselves by import: `chat/apps.py` imports `workflows.employee_return.definition` in `AppConfig.ready()`, and `voice/bot.py` imports it directly. That is the only place a concrete workflow module is named — `engine/` only ever does `registry.get(name)`.
 
@@ -150,7 +153,15 @@ Three things stay fixed regardless of language, and each is a deliberate choice:
 
 Adding a language is one entry in each workflow's `opening_messages` plus, for voice, one line in `voice/pipeline.py::_DEEPGRAM_LANGUAGES`. The greeting is the only string a human has to translate — everything else is instructed.
 
-**The language is chosen when the conversation starts, not negotiated during it**, which is why the landing page offers each workflow in each language rather than one button. That is a real constraint on voice and a deliberate simplification on text. On voice, the language configures three separate things — Deepgram's model, the reply prompt, and the ElevenLabs voice — and Deepgram is configured once when the pipeline is built, before any turn runs. `nova-3` does support `language=multi` for code-switching, but it would only fix the *listening* half: the bot would understand Spanish and keep answering in English, which is worse than either consistent option. Choosing up front keeps all three in agreement. See "Description of potential improvements" for what negotiating it would take.
+**The language is where the conversation *starts*, not what it is stuck with.** Answer in the other language, or just ask ("can we do this in Spanish?"), and it follows — on both surfaces, mid-conversation.
+
+That works because of two mechanisms doing different jobs. The reply prompt is rebuilt every turn and tells the model to follow whoever it is talking to, which handles the *current* turn. Extraction reports the change on `SlotExtractions.language`, which `TurnEngine` writes to `context["language"]` and records as a `LANGUAGE_CHANGED` event — that is what makes it stick. Both are needed: chat holds no state between requests, so a switch that is never written down survives exactly one turn and reverts on the next page load.
+
+Language is deliberately **not** a slot. It is a property of the conversation rather than an answer a workflow asked for: no workflow declares it, every conversation has one, and it has no business appearing in a workflow's structured output. Making it a slot would also subject it to the slot lifecycle — retried when unresolved, deferred after too many attempts — which is meaningless for something nobody is being asked.
+
+On voice, the piece that had to change was speech-to-text. ElevenLabs `eleven_flash_v2_5` is already multilingual and the prompt is already per-turn, but Deepgram is configured once when the pipeline is built and a call cannot rebuild it mid-stream. Pinning it fails worse than it sounds: a caller greeted in English who answers in Spanish is transcribed as *garbage*, not merely answered in the wrong language, so the engine extracts nothing from the noise. `nova-3` with `language=multi` transcribes either language and switches within an utterance. `DEEPGRAM_LANGUAGE_MODE=fixed` pins it back for a genuinely single-language deployment, which buys a small accuracy edge from a dedicated model.
+
+The one thing that cannot adapt is the greeting: it is spoken before the employee has said anything, so *someone* has to choose it. That is the only reason the landing page asks.
 
 ### The engine mechanism
 
@@ -186,14 +197,18 @@ pip install -r requirements.txt          # pulls in pipecat + Deepgram/ElevenLab
 # add to .env:  DEEPGRAM_API_KEY=...  and  ELEVENLABS_API_KEY=...
 
 python -m voice.preflight                # verify keys before dialling
-python -m voice.bot --employee-name David --expected-return-date 2026-09-01
+./run.sh                                 # then click "Voice" on the landing page
 ```
 
 `voice.preflight` checks Postgres, OpenRouter, Deepgram and ElevenLabs, and reports the ElevenLabs subscription tier and whether the configured voice exists in the account. It's worth running first: the failure modes inside a live WebRTC session are hard to read — a rejected key and a voice id that isn't in your account both present as "the bot never says anything", with nothing useful in the logs.
 
-Open the URL it prints (http://localhost:7860), allow the microphone, and talk. The bot speaks the same greeting the chat page renders, then runs the conversation. Transcript, event log and structured output land in Postgres exactly as they do for text.
+A call is a page in the app (`/chat/<id>/voice/`), not a separate tool: press **Start call**, allow the microphone, and talk. The bot speaks the same greeting the chat page renders, then runs the conversation. Transcript, event log and structured output land in Postgres exactly as they do for text.
 
-Pass `--conversation-id <uuid>` instead to continue an existing conversation — including one started in the text chat.
+The browser side is plain `RTCPeerConnection` — no client SDK and no bundler, the same choice as the vendored htmx. Signalling is a single POST to `/api/offer`, because the offer is sent after ICE gathering completes rather than trickling candidates; that needs no second endpoint and buys nothing when the bot is on the same host.
+
+**The transcript panel beside the call reads Postgres, not the audio pipeline.** It polls `/chat/<id>/transcript.json` once a second. Every turn is persisted by `ConversationRunner` before the agent finishes speaking it, so the database is a complete and current view of a live call — no RTVI plumbing, and the same panel works for both surfaces. Open a voice call on a conversation you started by typing and its history is already there.
+
+`python -m voice.bot --conversation-id <uuid>` runs the same call against pipecat's playground instead, which is worth keeping for debugging: it exposes the raw frame and metrics view that a product UI has no business showing.
 
 **No ngrok, no public URL, no webhook.** The pipeline runs in-process, so there is nothing to tunnel and no inbound endpoint to secure. The alternative — renting the media session from a hosted agent product and serving it a `/v1/chat/completions`-shaped webhook — needs localhost exposed to the public internet, a shared secret on that endpoint, and some way to correlate an inbound call with a conversation id. Owning the pipeline removes all three.
 
@@ -220,6 +235,8 @@ Text and voice scale very differently, and the design is shaped around that.
 **Voice** does not. A call is a long-lived media session holding a WebRTC connection, a VAD model and open STT/TTS streams, so capacity is `concurrent calls × per-bot memory/CPU`, and the deployment shape is a bot-runner spawning a process (or container) per call. What keeps that affordable is that **the bot holds no conversation state of its own** — everything durable is written to Postgres at the end of every turn. Bots are disposable: a crashed bot loses the audio session, not the conversation, and the same `conversation_id` can be resumed by a new call or by the text chat.
 
 Per turn the cost is two LLM calls (reply + extraction) plus one Deepgram and one ElevenLabs stream, of which only the reply is on the critical path.
+
+**What ships here is the demo shape, not that one.** `app.py` runs the media for each call in the same event loop as the web server, which is right for one or two concurrent calls and wrong past that — a busy call competes with request handling. Splitting them is a deployment change rather than a code change: the call is `voice/session.py::run_call` either way, and `python -m voice.bot` is already the process-per-call version of exactly the same pipeline.
 
 ## Explanation of key design decisions
 
@@ -290,8 +307,8 @@ Coverage highlights: the PRD's required conversation scenarios — happy path, d
 Deferred deliberately, each for a stated reason rather than by omission:
 
 - **An eval harness over the workflows.** The most valuable missing piece, and the honest answer to "which model should this run on." Model choice is currently a config value picked by judgement; it should be picked by measurement. The substrate already exists — `ConversationEvent` records every slot transition, so a run is scoreable without a human reading transcripts. The shape: a set of fixed transcripts per workflow (the same scenarios the branching tests cover — clean answers, multi-slot answers, revisions, refusals, ambiguity), replayed against each candidate model N times, scored on slot-level extraction accuracy, `answered_without_value` rate, `LLMFailure` rate, turns-to-completion, and cost/latency per conversation. That turns `OPENROUTER_MODEL` from a guess into a ranked decision, catches prompt regressions that unit tests structurally cannot, and is the only way to know whether a cheap fast model is *good enough* for the voice path — where latency matters most and a large model costs the most. It also generalises: every workflow added to the platform gets scored by the same harness.
-- **A typed context model per workflow.** The clearest remaining rough edge, and the one the second workflow exposed. `ConversationState.context` is an untyped dict validated by nothing, yet it feeds the opening message — so a missing `employee_name` is a `KeyError` at conversation start rather than a validation error at seed time. Worse, three places now encode per-workflow knowledge of what belongs in it: `SEED_CONTEXT_PARAMS` in `chat/views.py`, and an `if workflow.name == ...` in both `seed_demo_conversation` and `voice/bot.py`. A `context_model: type[BaseModel]` on `WorkflowDefinition` would fix all of it at once — seed entry points could build context generically by introspecting the model's fields, bad input would fail loudly at the boundary, and adding a workflow would stop requiring edits in three unrelated files. Deferred because it changes a platform type and the current version is honest about its limits, not because it's hard.
-- **Language negotiated in the conversation rather than seeded before it.** Today `context["language"]` is set when the conversation is created. The natural version is that an employee simply answers in Spanish, or asks for it, and the agent follows. The two surfaces are not equally far from this, which is the interesting part. **Text is nearly there**: the language is read from `context` at prompt-build time on every turn, so nothing structural blocks a switch — it needs the extraction call to return an optional `language` field that `TurnEngine` writes to context and emits an event for. Reusing the existing extraction call means no added latency, but because extraction runs *concurrently* with the streaming reply, a switch can only take effect on the following turn: one more sentence in the old language, then the new one. **Voice cannot do it at all** without rebuilding the STT service mid-call, since Deepgram is configured when the pipeline is built. `nova-3`'s `language=multi` would solve the listening half — and is worth adopting on its own merit, because a caller seeded as English who answers `"sí, el quince"` is currently transcribed as garbage rather than merely answered in the wrong language — but the reply language and the TTS voice would still need to change, and the honest conclusion is that mid-call switching is a different feature from mid-chat switching. Deferred because a half-working switch is worse than a clear choice at the start, not because either half is hard.
+- **A typed context model per workflow.** The clearest remaining rough edge, and the one the second workflow exposed. `ConversationState.context` is an untyped dict validated by nothing, yet it feeds the opening message — so a missing `employee_name` is a `KeyError` at conversation start rather than a validation error at seed time. Worse, four places now encode per-workflow knowledge of what belongs in it: `SEED_CONTEXT_PARAMS` and `DEMO_SEEDS` in `chat/views.py`, and an `if workflow.name == ...` in both `seed_demo_conversation` and `voice/bot.py`. A `context_model: type[BaseModel]` on `WorkflowDefinition` would fix all of it at once — seed entry points could build context generically by introspecting the model's fields, bad input would fail loudly at the boundary, and adding a workflow would stop requiring edits in four unrelated files. Deferred because it changes a platform type and the current version is honest about its limits, not because it's hard.
+- **Language detection that does not cost a turn on voice.** Switching works on both surfaces, but the mechanisms are not equally sharp. Extraction runs concurrently with the streaming reply, so the *stored* language lands one turn late; the reply itself is already correct because the prompt tells the model to follow the user, which hides the lag on text. On voice there is a second, real gap: Deepgram in `multi` mode transcribes both languages but the engine only learns of a switch through the extraction call, so a caller who switches gets one turn where speech-to-text is right and the persisted state is stale. Deepgram returns a detected language per utterance; feeding that straight into `context` would close it without waiting for the model. Deferred because the current behaviour is correct, just one turn slower than it needs to be.
 - **A third workflow with a different shape.** The two that exist are both "ask a person some questions and record the answers." Something genuinely different — a workflow where an earlier answer determines whether a later question is *legal* rather than merely relevant — would be the real test of whether the slot machine generalises, and is the case where the README's own argument says a node graph would win.
 - **Streaming the reply into the chat page.** The seam already exists: `ConversationRunner.advance` takes an `on_reply_chunk` callback, which voice uses to push tokens into TTS. Chat passes `None` and waits for the finished text. Wiring it to SSE would show text arriving word by word instead of a typing indicator — presentation work on an interface that is already there.
 - **Retention, deletion and access control.** The largest deliberate gap, and the one most specific to this domain: this system stores medical clearance status against named employees, which is **GDPR Article 9 special-category data**. Three things are missing. (1) `/chat/<uuid>/` is unauthenticated — an unguessable URL is not access control, and production needs signed short-lived links for employees and SSO with role-based access for HR. (2) Nothing expires. The structured record plausibly lives as long as the employment relationship, but the *transcript* — where free-text disclosure actually lands — should not; the shape is an `expires_at` column plus a job that redacts transcripts and free-text slot values while keeping the aggregate record, and a `redacted_at` marker so removal is visible rather than indistinguishable from never having collected it. (3) Transcripts reach OpenRouter and audio reaches Deepgram/ElevenLabs, each a processor needing a DPA and a no-retention setting — a procurement decision as much as a technical one, and harder because OpenRouter routes across upstream providers. None of this is hard to build; all of it needs decisions from a customer's legal team rather than from a take-home.
