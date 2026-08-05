@@ -249,14 +249,16 @@ Built here, and the reason the two are separable:
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
 
-# No DB, no network, no API key, no audio devices
-pytest tests/engine tests/workflows tests/llm_providers tests/voice
+# 85 tests. No DB, no network, no API key, no audio devices.
+pytest
 
-# Needs a real Postgres (docker compose provides one)
+# All 106, including the two suites that need a real Postgres.
 docker compose up -d db
 DJANGO_SETTINGS_MODULE=config.settings POSTGRES_HOST=localhost POSTGRES_PORT=5432 \
-  pytest tests/persistence_django tests/chat
+  pytest
 ```
+
+`pytest` on its own runs everything that doesn't need a database, and prints which suites it skipped and why. That split is deliberate: the engine, the workflows and the providers have no Django dependency, and `DJANGO_SETTINGS_MODULE` is left unset in `pyproject.toml` so that stays true by construction rather than by convention — if something under `engine/` ever grows a Django import, the bare run fails. `tests/persistence_django` and `tests/chat` are the two suites that legitimately need it, and `tests/conftest.py` skips them rather than letting a collection error abort the run.
 
 No test makes a network call and none needs an API key: providers are injected directly (`tests/support/fake_llm.py`), and the OpenRouter adapter is tested against a mocked SDK boundary.
 
