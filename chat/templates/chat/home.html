@@ -4,6 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Conversational Agent — entry points</title>
+  {# Inline, so no favicon request 404s in the console. #}
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><text y='14' font-size='14'>&#128172;</text></svg>">
   <style>
     :root { --line: #e5e7eb; --muted: #6b7280; --indigo: #4f46e5; --bg: #f9fafb; }
     * { box-sizing: border-box; }
@@ -33,9 +35,13 @@
     a.btn.ghost { background: #fff; color: var(--indigo); border: 1px solid var(--indigo); }
 
     code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .78rem; }
+    /* These are commands to copy, so they wrap rather than scroll — a
+       horizontally-scrolling <pre> hides the end of the line, which is exactly
+       where the arguments that matter are. */
     pre {
       background: var(--bg); border: 1px solid var(--line); border-radius: .4rem;
-      padding: .45rem .6rem; margin: 0; overflow-x: auto; flex: 1; min-width: 0;
+      padding: .45rem .6rem; margin: 0; flex: 1; min-width: 0;
+      white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6;
     }
 
     table { border-collapse: collapse; width: 100%; font-size: .84rem; }
