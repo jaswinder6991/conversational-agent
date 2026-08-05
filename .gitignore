@@ -8,9 +8,8 @@ db.sqlite3
 .DS_Store
 staticfiles/
 .playwright-mcp/
-review_prep.md
 .claude/
 
-# Kept locally, not part of the submission.
-docs/PLAN.md
+# Working notes, kept locally and not part of the submission.
+docs/
 problem.md

@@ -1,7 +1,7 @@
 [tool.pytest.ini_options]
 # DJANGO_SETTINGS_MODULE is deliberately NOT set here. tests/engine, tests/workflows
 # and tests/llm_providers must be runnable as plain pytest with no Django, no DB, no
-# network (see docs/PLAN.md "Testing"). tests/persistence_django, tests/chat and
+# network (see README "Tests"). tests/persistence_django, tests/chat and
 # tests/voice need Django + a real test DB, so they're run with
 # DJANGO_SETTINGS_MODULE=config.settings set as an env var (see README) rather than
 # forcing django.setup() on every test in the suite.

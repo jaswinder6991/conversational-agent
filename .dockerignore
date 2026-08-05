@@ -14,5 +14,6 @@ __pycache__/
 .DS_Store
 .playwright-mcp/
 
-# Private notes, never shipped.
-review_prep.md
+# Local scratch and notes that are not part of the application.
+docs/
+*.local.md
