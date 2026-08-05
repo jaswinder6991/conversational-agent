@@ -1,0 +1,364 @@
+from __future__ import annotations
+
+import asyncio
+from typing import Awaitable, Callable
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from engine.events import ConversationEvent, EventType
+from engine.llm import LLMProvider
+from engine.schema import KnownSlot, SlotExtraction
+from engine.state import ConversationState, Message, SlotState, SlotStatus
+from engine.workflow import DEFAULT_LANGUAGE, SlotDefinition, WorkflowDefinition
+
+
+ReplyChunkHandler = Callable[[str], Awaitable[None]]
+"""Called with each piece of the agent's reply as it is generated, so a
+streaming transport can start speaking before the turn has finished."""
+
+
+class TurnOutcome(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    new_state: ConversationState
+    agent_message: str
+    events: list[ConversationEvent] = Field(default_factory=list)
+    is_complete: bool = False
+
+
+class TurnPlan(BaseModel):
+    """What the engine needs answered before it can advance a turn: which slots
+    are still open, and what it already knows that the user might revise.
+
+    Exists so a caller can interleave work between deciding *what to ask about*
+    and applying *what came back*. The voice pipeline starts streaming audio
+    from `open_slots` while extraction is still in flight; the text adapter
+    just runs both together. Neither owns any conversation logic — the engine
+    still decides everything, it just does it in two steps instead of one."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    state: ConversationState
+    open_slots: list[SlotDefinition] = Field(default_factory=list)
+    known_slots: list[KnownSlot] = Field(default_factory=list)
+    events: list[ConversationEvent] = Field(default_factory=list)
+    is_complete: bool = False
+    """True when there was nothing left to ask — the caller must not call the
+    LLM at all, and should finish via `TurnEngine.complete(plan)`."""
+
+
+class TurnEngine:
+    """Stateless: every call takes a ConversationState and returns a new one.
+    No DB, no session, no in-memory conversation object survives across calls
+    — that's what lets this be driven from independent HTTP requests (chat)
+    and a long-lived voice pipeline process without them sharing memory, and
+    what makes a dropped voice bot recoverable rather than a lost conversation."""
+
+    def __init__(self, llm: LLMProvider, max_attempts_per_slot: int = 3) -> None:
+        self._llm = llm
+        self._max_attempts_per_slot = max_attempts_per_slot
+
+    def start(self, state: ConversationState, workflow: WorkflowDefinition) -> TurnOutcome:
+        """Opening turn: no user message yet, just the greeting."""
+        state = state.model_copy(deep=True)
+        events = self._sync_relevance(state, workflow)
+        opening = workflow.opening_message(state.context)
+        return TurnOutcome(new_state=state, agent_message=opening, events=events)
+
+    async def handle_turn(
+        self,
+        state: ConversationState,
+        workflow: WorkflowDefinition,
+        transcript: list[Message],
+        on_reply_chunk: ReplyChunkHandler | None = None,
+    ) -> TurnOutcome:
+        """Run one complete turn.
+
+        Reply and extraction are two separate LLM calls (see LLMProvider), and
+        they are deliberately *concurrent*: extraction is dispatched first, then
+        the reply is streamed while it is still in flight. Measured against a
+        real model, the reply's first token lands around 1s while extraction
+        takes about 4s — so serialising them would mean roughly three seconds of
+        dead air on every voice turn, which is precisely what the old single
+        forced-tool-call design did.
+
+        Pass `on_reply_chunk` to receive the reply as it is generated (the voice
+        pipeline pushes each chunk into TTS, so audio starts on the first
+        token). Omit it and the turn simply resolves to the finished text.
+
+        `transcript` must already include the user's latest message — the
+        engine only reads it, it never appends to persisted history itself."""
+        plan = self.plan_turn(state, workflow)
+        if plan.is_complete:
+            return self.complete(plan)
+
+        # Dispatched before the reply stream is opened so the slower of the two
+        # calls gets a head start.
+        language = state.context.get("language", DEFAULT_LANGUAGE)
+        extraction = asyncio.create_task(
+            self._llm.extract_slots(
+                transcript=transcript,
+                open_slots=plan.open_slots,
+                known_slots=plan.known_slots,
+                workflow=workflow,
+                language=language,
+            )
+        )
+
+        chunks: list[str] = []
+        try:
+            async for chunk in self._llm.stream_reply(
+                transcript=transcript,
+                open_slots=plan.open_slots,
+                known_slots=plan.known_slots,
+                workflow=workflow,
+                language=language,
+            ):
+                chunks.append(chunk)
+                if on_reply_chunk is not None:
+                    await on_reply_chunk(chunk)
+        except Exception as exc:
+            # Nothing to say: the turn is lost. Don't leave the extraction call
+            # orphaned in the event loop.
+            extraction.cancel()
+            return self.failed_turn(plan, exc)
+
+        reply = "".join(chunks).strip()
+
+        try:
+            extractions = await extraction
+        except Exception as exc:
+            # Survivable, unlike a failed reply: the user already heard an
+            # answer, the slots just don't advance and get asked again.
+            outcome = self.apply_extractions(plan, workflow, [], reply)
+            outcome.events.append(
+                self._event(
+                    plan.state,
+                    EventType.LLM_ERROR,
+                    detail={"error": str(exc), "phase": "extraction"},
+                )
+            )
+            return outcome
+
+        return self.apply_extractions(plan, workflow, extractions, reply)
+
+    def plan_turn(self, state: ConversationState, workflow: WorkflowDefinition) -> TurnPlan:
+        """Step 1 of a turn: recompute branch relevance and work out what is
+        still open. Makes no LLM call, so a caller can act on the result (start
+        streaming audio) before extraction has finished."""
+        state = state.model_copy(deep=True)
+        events = self._sync_relevance(state, workflow)
+
+        # Ordered by workflow.slots (Python source, always stable) — never by
+        # state.slots dict order, which is NOT guaranteed to survive a round
+        # trip through a JSONB column (Postgres reorders object keys).
+        open_slots = self._open_slots_in_declared_order(state, workflow)
+        if not open_slots:
+            return TurnPlan(state=state, events=events, is_complete=True)
+
+        state.turn_index += 1
+        return TurnPlan(
+            state=state,
+            open_slots=open_slots,
+            known_slots=self._known_slots(state, workflow),
+            events=events,
+        )
+
+    def apply_extractions(
+        self,
+        plan: TurnPlan,
+        workflow: WorkflowDefinition,
+        extractions: list[SlotExtraction],
+        agent_message: str,
+    ) -> TurnOutcome:
+        """Step 2 of a turn: fold what the model extracted back into state.
+
+        Safe to call after the reply has already been spoken — the extraction
+        only ever affects which slots are open *next* turn, never what was just
+        said. That is what lets voice put this off the critical path."""
+        state = plan.state
+        slot_defs = workflow.slot_map()
+        events = list(plan.events)
+
+        # Slots stay revisable even once FILLED/DEFERRED — a user correcting an
+        # earlier answer (e.g. a revised return date) or giving a late answer
+        # after being deferred should update state, not be discarded. Only
+        # NOT_APPLICABLE and REFUSED are truly closed to further extraction.
+        revisable = {
+            SlotStatus.OPEN,
+            SlotStatus.NEEDS_CLARIFICATION,
+            SlotStatus.FILLED,
+            SlotStatus.DEFERRED,
+        }
+
+        # Applied to a fixpoint rather than in one pass, because an extraction
+        # can *open* the slot another extraction in the same batch belongs to.
+        # "No, and I'd rather not say why" answers `open_to_relocation` and
+        # refuses `decline_reason`, but `decline_reason` is NOT_APPLICABLE
+        # until the first one lands — a single pass silently discards the
+        # second half of what the user said. Same shape as "yes, I can't stand
+        # for long periods" filling both `accommodation_needed` and
+        # `accommodation_details`.
+        #
+        # Each round applies whatever is currently applicable, then re-runs the
+        # branch predicates so the next round sees the slots that just opened.
+        # Terminates because a round that applies nothing new stops the loop.
+        pending = list(extractions)
+        while pending:
+            deferred_to_next_round: list[SlotExtraction] = []
+            applied_any = False
+            for extraction in pending:
+                slot_def = slot_defs.get(extraction.slot_name)
+                if slot_def is None:
+                    continue
+                if state.slots[slot_def.name].status in revisable:
+                    events.append(self._apply_extraction(state, slot_def, extraction))
+                    applied_any = True
+                else:
+                    deferred_to_next_round.append(extraction)
+            pending = deferred_to_next_round
+            events.extend(self._sync_relevance(state, workflow))
+            if not applied_any:
+                # Nothing moved, so nothing will: the remaining extractions are
+                # for slots that are genuinely closed (NOT_APPLICABLE for this
+                # conversation, or REFUSED) and are correctly dropped.
+                break
+
+        if not state.open_slot_names():
+            return self._complete(state, events, agent_message=agent_message)
+
+        return TurnOutcome(new_state=state, agent_message=agent_message, events=events)
+
+    def complete(self, plan: TurnPlan) -> TurnOutcome:
+        """Finish a turn that had nothing left to ask (`plan.is_complete`)."""
+        return self._complete(plan.state, list(plan.events))
+
+    def failed_turn(self, plan: TurnPlan, error: Exception) -> TurnOutcome:
+        """The LLM could not be reached or produced nothing usable. State is
+        left untouched apart from the turn counter, so the user can simply try
+        again — an LLMFailure must never surface as an exception to a caller."""
+        events = list(plan.events)
+        events.append(self._event(plan.state, EventType.LLM_ERROR, detail={"error": str(error)}))
+        events.append(self._event(plan.state, EventType.LLM_RETRY))
+        return TurnOutcome(
+            new_state=plan.state,
+            agent_message="Sorry, I had trouble with that — could you say that again?",
+            events=events,
+        )
+
+    def _apply_extraction(
+        self, state: ConversationState, slot_def: SlotDefinition, extraction: SlotExtraction
+    ) -> ConversationEvent:
+        slot_state = state.slots[slot_def.name]
+
+        if extraction.resolution == "refused":
+            slot_state.status = SlotStatus.REFUSED
+            return self._event(state, EventType.SLOT_REFUSED, slot_def.name)
+
+        if extraction.resolution == "unresolved":
+            return self._mark_unresolved(state, slot_state, detail={"reason": "llm_marked_unresolved"})
+
+        # 'answered' with no value: the model believes it got an answer but sent
+        # nothing usable. Logged distinctly from a genuine 'unresolved' because
+        # the two need opposite fixes — this one is a schema/prompt problem on
+        # our side, not an ambiguous user.
+        if extraction.value is None:
+            return self._mark_unresolved(state, slot_state, detail={"reason": "answered_without_value"})
+
+        try:
+            cleaned = slot_def.validate_value(extraction.value)
+        except Exception as exc:
+            return self._mark_unresolved(
+                state,
+                slot_state,
+                detail={"reason": "validation_failed", "rejected_value": _jsonable(extraction.value), "error": str(exc)},
+            )
+
+        slot_state.value = cleaned
+        slot_state.status = SlotStatus.FILLED
+        slot_state.attempts = 0
+        return self._event(state, EventType.SLOT_FILLED, slot_def.name, detail={"value": _jsonable(cleaned)})
+
+    def _mark_unresolved(
+        self, state: ConversationState, slot_state: SlotState, detail: dict | None = None
+    ) -> ConversationEvent:
+        slot_state.attempts += 1
+        if slot_state.attempts >= self._max_attempts_per_slot:
+            slot_state.status = SlotStatus.DEFERRED
+            return self._event(state, EventType.SLOT_DEFERRED, slot_state.name, detail=detail)
+        slot_state.status = SlotStatus.NEEDS_CLARIFICATION
+        return self._event(state, EventType.SLOT_NEEDS_CLARIFICATION, slot_state.name, detail=detail)
+
+    def _known_slots(
+        self, state: ConversationState, workflow: WorkflowDefinition
+    ) -> list[KnownSlot]:
+        """Slots that are revisable but not currently being asked about. The
+        model has to be told these exist, or it can never report the revision
+        that `_apply_extraction` is willing to accept — see KnownSlot."""
+        known: list[KnownSlot] = []
+        for slot_def in workflow.slots:
+            status = state.slots[slot_def.name].status
+            if status not in (SlotStatus.FILLED, SlotStatus.DEFERRED):
+                continue
+            known.append(
+                KnownSlot(
+                    name=slot_def.name,
+                    description=slot_def.description,
+                    value=_jsonable(state.slots[slot_def.name].value),
+                    already_answered=status == SlotStatus.FILLED,
+                )
+            )
+        return known
+
+    def _open_slots_in_declared_order(
+        self, state: ConversationState, workflow: WorkflowDefinition
+    ) -> list[SlotDefinition]:
+        open_statuses = (SlotStatus.OPEN, SlotStatus.NEEDS_CLARIFICATION)
+        return [slot_def for slot_def in workflow.slots if state.slots[slot_def.name].status in open_statuses]
+
+    def _sync_relevance(
+        self, state: ConversationState, workflow: WorkflowDefinition
+    ) -> list[ConversationEvent]:
+        """Recompute branch predicates every turn — a slot can flip relevance
+        in either direction as other slots get filled (e.g. accommodation
+        details becomes relevant only once accommodation_needed is True)."""
+        events: list[ConversationEvent] = []
+        terminal = (SlotStatus.FILLED, SlotStatus.REFUSED, SlotStatus.DEFERRED)
+        for slot_def in workflow.slots:
+            slot_state = state.slots.setdefault(slot_def.name, SlotState(name=slot_def.name))
+            relevant = slot_def.is_relevant(state)
+            if not relevant and slot_state.status not in (*terminal, SlotStatus.NOT_APPLICABLE):
+                slot_state.status = SlotStatus.NOT_APPLICABLE
+                events.append(self._event(state, EventType.SLOT_NOT_APPLICABLE, slot_def.name))
+            elif relevant and slot_state.status == SlotStatus.NOT_APPLICABLE:
+                slot_state.status = SlotStatus.OPEN
+        return events
+
+    def _complete(
+        self, state: ConversationState, events: list[ConversationEvent], agent_message: str | None = None
+    ) -> TurnOutcome:
+        state.is_complete = True
+        events.append(self._event(state, EventType.CONVERSATION_COMPLETED))
+        message = agent_message or "Thanks — that's everything I needed. Take care, and welcome back!"
+        return TurnOutcome(new_state=state, agent_message=message, events=events, is_complete=True)
+
+    def _event(
+        self,
+        state: ConversationState,
+        event_type: EventType,
+        slot_name: str | None = None,
+        detail: dict | None = None,
+    ) -> ConversationEvent:
+        return ConversationEvent(
+            conversation_id=state.conversation_id,
+            turn_index=state.turn_index,
+            event_type=event_type,
+            slot_name=slot_name,
+            detail=detail or {},
+        )
+
+
+def _jsonable(value):
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return value

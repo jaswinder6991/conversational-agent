@@ -1,0 +1,67 @@
+from __future__ import annotations
+
+from typing import AsyncIterator, Protocol
+
+from engine.schema import FinalSynthesis, KnownSlot, SlotExtraction
+from engine.state import ConversationState, Message
+from engine.workflow import DEFAULT_LANGUAGE, SlotDefinition, WorkflowDefinition
+
+
+class LLMProvider(Protocol):
+    """Conversation logic never depends on a specific vendor — only on this.
+    Implementations must never let a vendor-specific exception escape;
+    wrap failures as engine.exceptions.LLMFailure.
+
+    Speaking and extracting are deliberately two calls, not one.
+
+    A single call that returns both the prose and the structured extraction
+    has to force a tool call, and forcing a tool call suppresses natural text
+    — so nothing can be spoken until the entire JSON has been generated. On a
+    live voice call that is dead air for the whole completion. Splitting them
+    puts only `stream_reply` on the critical path: audio starts as soon as the
+    first tokens land, while `extract_slots` runs against the same transcript
+    to update slot state for the *next* turn.
+
+    The split also happens to be more robust. Extraction stays a forced tool
+    call, which matters on smaller/faster models — left optional, they skip it.
+
+    Async, and streaming for the reply, because the caller that matters for
+    latency is a media pipeline running inside an event loop."""
+
+    def stream_reply(
+        self,
+        *,
+        transcript: list[Message],
+        open_slots: list[SlotDefinition],
+        known_slots: list[KnownSlot],
+        workflow: WorkflowDefinition,
+        language: str = DEFAULT_LANGUAGE,
+    ) -> AsyncIterator[str]:
+        """Yield the agent's next utterance as it is generated. Callers that
+        don't stream (the text adapter) just join the chunks.
+
+        `language` is the conversation's language, from `context`. It changes
+        what the agent *speaks*, not what the engine stores — slot values are
+        normalised the same way regardless."""
+        ...
+
+    async def extract_slots(
+        self,
+        *,
+        transcript: list[Message],
+        open_slots: list[SlotDefinition],
+        known_slots: list[KnownSlot],
+        workflow: WorkflowDefinition,
+        language: str = DEFAULT_LANGUAGE,
+    ) -> list[SlotExtraction]:
+        """Structured extraction over the same transcript. Off the critical
+        path — a caller may run this concurrently with, or after, the reply."""
+        ...
+
+    async def generate_final_synthesis(
+        self,
+        *,
+        transcript: list[Message],
+        state: ConversationState,
+        workflow: WorkflowDefinition,
+    ) -> FinalSynthesis: ...
