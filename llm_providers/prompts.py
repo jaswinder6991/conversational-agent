@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+from datetime import date
+
+from engine.schema import KnownSlot
+from engine.state import Message
+from engine.workflow import SlotDefinition, WorkflowDefinition
+
+_ROLE_MAP = {"agent": "assistant", "user": "user", "system": "system"}
+
+
+def _open_slots_block(open_slots: list[SlotDefinition]) -> str:
+    return "\n".join(f"- {slot.name}: {slot.description}" for slot in open_slots)
+
+
+def _known_slots_block(known_slots: list[KnownSlot]) -> str:
+    if not known_slots:
+        return ""
+    lines = []
+    for slot in known_slots:
+        if slot.already_answered:
+            lines.append(f"- {slot.name}: currently recorded as {slot.value!r} — {slot.description}")
+        else:
+            lines.append(f"- {slot.name}: still unanswered, stop asking — {slot.description}")
+    return "\n".join(lines)
+
+
+def _today_block(today: date | None) -> str:
+    """Ground relative dates.
+
+    Without this the model has no idea what day it is and anchors on its
+    training data: "the 1st of September", said in August 2026, came back as
+    `2025-09-01` — a date in the past, which then made `return_status`
+    nonsense. Models cannot know the current date, so it has to be told.
+
+    Both halves of a turn get it: the extraction call resolves the date, and
+    the reply call speaks it back and reasons about whether it is soon."""
+    today = today or date.today()
+    return (
+        f"Today's date is {today.isoformat()}. Resolve every relative or partial "
+        "date against it — 'next Tuesday', 'the 15th', 'the 1st of September'. A "
+        "date with no year means the next occurrence of it, never one in the past."
+    )
+
+
+_LANGUAGE_NAMES = {"en": "English", "es": "Spanish"}
+
+# Operators read the summary and the structured record; employees have the
+# conversation. Those are different audiences and get different languages —
+# see `build_final_system_prompt`.
+OPERATOR_LANGUAGE = "English"
+
+
+def _language_name(code: str) -> str:
+    """Fall back to the raw code rather than to English. A model given an
+    unrecognised code still does something reasonable with 'pt-BR'; silently
+    substituting English would make an unsupported language look supported."""
+    return _LANGUAGE_NAMES.get(code, code)
+
+
+def _speak_language_block(language: str) -> str:
+    return (
+        f"Speak {_language_name(language)}. Use it for the entire reply, including "
+        "dates and numbers, and match the user's register — if they write informally, "
+        "reply informally. If the user switches language mid-conversation, follow them."
+    )
+
+
+def build_reply_system_prompt(
+    workflow: WorkflowDefinition,
+    open_slots: list[SlotDefinition],
+    known_slots: list[KnownSlot] | None = None,
+    today: date | None = None,
+    language: str = "en",
+) -> str:
+    """Prompt for the *spoken* half of a turn. Says nothing about tools or
+    schemas — this call streams plain prose straight into TTS, and any mention
+    of structured output just invites the model to narrate JSON."""
+    known = _known_slots_block(known_slots or [])
+    known_section = (
+        f"\n\nAlready on file — do not ask about these again:\n{known}" if known else ""
+    )
+    return (
+        f"{workflow.objective}\n\n"
+        f"{_speak_language_block(language)}\n\n"
+        f"{_today_block(today)}\n\n"
+        "You still need to find out:\n"
+        f"{_open_slots_block(open_slots)}"
+        f"{known_section}\n\n"
+        "Reply with your next spoken turn only — one or two short, warm, natural "
+        "sentences. This is read aloud, so use no markdown, no bullet points, no "
+        "lists and no headings. Ask about at most two of the outstanding items at "
+        "once. If the user just corrected something, acknowledge the correction "
+        "briefly. Do not summarise everything back to them unless the "
+        "conversation is finished."
+    )
+
+
+def build_extraction_system_prompt(
+    workflow: WorkflowDefinition,
+    open_slots: list[SlotDefinition],
+    known_slots: list[KnownSlot] | None = None,
+    today: date | None = None,
+    language: str = "en",
+) -> str:
+    """Prompt for the *structured* half of a turn. Runs off the critical path
+    against the same transcript, and is the only call that emits a tool call."""
+    known = _known_slots_block(known_slots or [])
+    known_section = (
+        "\n\nYou already have the following on file. Only include one of these if the "
+        "user's latest message explicitly corrects, revises, or volunteers a new value "
+        "for it — for example revising a date they gave earlier. Otherwise leave them "
+        f"out entirely:\n{known}"
+        if known
+        else ""
+    )
+    return (
+        f"{workflow.objective}\n\n"
+        f"The user is speaking {_language_name(language)}. Dates and yes/no answers are "
+        "normalised regardless of language — an ISO date is an ISO date, and 'sí' is "
+        "true. Free-text values stay in the user's own words; do not translate them.\n\n"
+        f"{_today_block(today)}\n\n"
+        "Your only job right now is to record what the user's latest message told you. "
+        "Do not write a reply — another call handles that.\n\n"
+        "Still outstanding (the user may answer more than one at once, or answer "
+        "something they weren't asked yet — only report what they actually said):\n"
+        f"{_open_slots_block(open_slots)}"
+        f"{known_section}\n\n"
+        "Call the submit_slot_extractions tool. For each slot you have new information "
+        "about, set resolution to 'answered' with a value, 'unresolved' if their answer "
+        "was ambiguous or missing, or 'refused' if they explicitly declined. Do not "
+        "guess a value you don't have. Whenever resolution is 'answered' you MUST also "
+        "set value — true/false for yes/no slots, an ISO YYYY-MM-DD string for dates. An "
+        "'answered' extraction with a null value is thrown away. A direct yes/no answer "
+        "still counts as 'answered' even when the user immediately adds detail in the "
+        "same sentence — e.g. 'Yes, I can't stand for long periods' answers a yes/no "
+        "accommodation question AND gives the accommodation detail; extract both if both "
+        "slots are listed above. Don't mark a slot 'unresolved' just because the sentence "
+        "contains more than a bare yes/no."
+    )
+
+
+def build_final_system_prompt(workflow: WorkflowDefinition) -> str:
+    return (
+        f"{workflow.objective}\n\n"
+        "The conversation above is now complete. Call the submit_final_synthesis tool with a "
+        "brief, factual summary of what was discussed and an overall sentiment classification "
+        f"for the employee's tone (positive, neutral, or negative).\n\n"
+        f"Write the summary in {OPERATOR_LANGUAGE}, even when the conversation was held in "
+        "another language. It is read by an operations team, not by the employee, and a "
+        "queue of summaries in mixed languages is not triageable."
+    )
+
+
+def messages_to_openai(transcript: list[Message], system_prompt: str) -> list[dict]:
+    formatted = [{"role": "system", "content": system_prompt}]
+    for message in transcript:
+        formatted.append({"role": _ROLE_MAP[message.role], "content": message.content})
+    return formatted
