@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Conversational Agent — entry points</title>
+  <style>
+    :root { --line: #e5e7eb; --muted: #6b7280; --indigo: #4f46e5; --bg: #f9fafb; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif; color: #111827;
+      max-width: 780px; margin: 0 auto; padding: 2rem 1rem 3rem; line-height: 1.5;
+    }
+    h1 { font-size: 1.4rem; margin: 0 0 .3rem; }
+    h2 { font-size: .95rem; margin: 2rem 0 .75rem; text-transform: uppercase;
+         letter-spacing: .04em; color: var(--muted); }
+    .lede { color: var(--muted); margin: 0 0 .5rem; }
+
+    .card { border: 1px solid var(--line); border-radius: .6rem; padding: 1rem 1.1rem; margin-bottom: .85rem; }
+    .card h3 { margin: 0 0 .2rem; font-size: 1.05rem; }
+    .card .objective {
+      color: var(--muted); font-size: .84rem; margin: 0 0 .85rem;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .slots { font-size: .78rem; color: var(--muted); font-weight: 400; }
+
+    .row { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin-bottom: .5rem; }
+    .row > .label { font-size: .78rem; color: var(--muted); width: 3.4rem; flex-shrink: 0; }
+    a.btn {
+      font-size: .85rem; text-decoration: none; padding: .3rem .75rem;
+      border-radius: .4rem; background: var(--indigo); color: #fff;
+    }
+    a.btn.ghost { background: #fff; color: var(--indigo); border: 1px solid var(--indigo); }
+
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .78rem; }
+    pre {
+      background: var(--bg); border: 1px solid var(--line); border-radius: .4rem;
+      padding: .45rem .6rem; margin: 0; overflow-x: auto; flex: 1; min-width: 0;
+    }
+
+    table { border-collapse: collapse; width: 100%; font-size: .84rem; }
+    th { text-align: left; color: var(--muted); font-weight: 500; font-size: .78rem;
+         padding: .3rem .5rem .3rem 0; border-bottom: 1px solid var(--line); }
+    td { padding: .4rem .5rem .4rem 0; border-bottom: 1px solid var(--line); }
+    td.done { color: #137333; }
+    .empty { color: var(--muted); font-size: .85rem; }
+    footer { margin-top: 2.5rem; font-size: .8rem; color: var(--muted); }
+    footer a { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <h1>Employee Return Coordinator</h1>
+  <p class="lede">
+    One conversation engine, two workflows, two surfaces. Text and voice drive the
+    same <code>TurnEngine</code> against the same Postgres state — a conversation
+    started in one can be continued in the other.
+  </p>
+
+  <h2>Workflows</h2>
+  {% for workflow in workflows %}
+    <div class="card">
+      <h3>{{ workflow.title }} <span class="slots">· {{ workflow.slot_count }} slots · <code>{{ workflow.name }}</code></span></h3>
+      <p class="objective">{{ workflow.objective }}</p>
+
+      <div class="row">
+        <span class="label">Chat</span>
+        {% for language in workflow.languages %}
+          <a class="btn" href="{{ language.chat_url }}">Start in {{ language.label }}</a>
+        {% endfor %}
+      </div>
+
+      {% for language in workflow.languages %}
+        <div class="row">
+          <span class="label">{% if forloop.first %}Voice{% endif %}</span>
+          <pre>{{ language.voice_command }}</pre>
+        </div>
+      {% endfor %}
+    </div>
+  {% endfor %}
+
+  <p class="lede" style="font-size:.84rem">
+    Voice runs as its own process — a call is a long-lived media session, not a
+    request/response cycle. Run one of the commands above, then open
+    <a href="{{ voice_url }}">{{ voice_url }}</a> and allow the microphone.
+    Language is fixed when the call starts: it configures speech-to-text, the
+    prompt and the voice together, so all three agree.
+  </p>
+
+  <h2>Recent conversations</h2>
+  {% if recent %}
+    <table>
+      <thead>
+        <tr><th>Started</th><th>Workflow</th><th>Turns</th><th>Status</th><th></th></tr>
+      </thead>
+      <tbody>
+        {% for conversation in recent %}
+          <tr>
+            <td>{{ conversation.created_at|date:"j M, H:i" }}</td>
+            <td><code>{{ conversation.workflow_name }}</code></td>
+            <td>{{ conversation.turn_index }}</td>
+            <td {% if conversation.is_complete %}class="done"{% endif %}>
+              {% if conversation.is_complete %}complete{% else %}in progress{% endif %}
+            </td>
+            <td><a href="{% url 'chat:conversation' conversation.id %}">open</a></td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="empty">None yet — start one above.</p>
+  {% endif %}
+
+  <h2>Inspect</h2>
+  <div class="row">
+    <a class="btn ghost" href="/admin/persistence_django/conversation/">Conversations</a>
+    <a class="btn ghost" href="/admin/persistence_django/conversationevent/">Slot events</a>
+    <a class="btn ghost" href="/admin/">Django admin</a>
+  </div>
+  <p class="lede" style="font-size:.84rem; margin-top:.6rem">
+    The event log is where the state machine is visible: every slot transition
+    is recorded with the turn that caused it, so a conversation can be
+    reconstructed after the fact rather than inferred from the transcript.
+  </p>
+
+  <footer>
+    Structured output, transcript and events all land in Postgres.
+    See <code>README.md</code> for architecture and design decisions.
+  </footer>
+</body>
+</html>

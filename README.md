@@ -11,28 +11,39 @@ cp .env.example .env
 # add your key — the app talks to a real model, there is no keyless mode
 echo "OPENROUTER_API_KEY=sk-or-..." >> .env
 
-docker compose up -d db
-docker compose run --rm web python manage.py migrate
-docker compose run --rm web python manage.py createsuperuser   # for the admin, below
-docker compose run --rm web python manage.py seed_demo_conversation --employee-name=David
-docker compose up
+python -m venv .venv && .venv/bin/pip install -r requirements.txt
+./run.sh
 ```
 
-The seed command prints a URL like `http://localhost:8000/chat/<id>/` — open it and have the conversation.
+`run.sh` starts Postgres, waits for it to actually accept connections, applies migrations and serves the app. Then open **http://localhost:8000/** — that page links every entry point there is: both workflows, both languages, text and voice, and the admin. Nothing else needs to be memorised.
 
-Two workflows ship, and conversations can run in English or Spanish:
+It is built from the workflow registry rather than a hardcoded list, so registering a third workflow makes it appear there with no edit to the page.
+
+<details>
+<summary>Docker Compose instead, or the individual commands</summary>
 
 ```bash
-# The second workflow: an internal-mobility check-in about relocating to a new office
+docker compose up -d db
+docker compose run --rm web python manage.py migrate
+docker compose up
+
+# Seeding from the command line, if you'd rather not click:
+docker compose run --rm web python manage.py seed_demo_conversation --employee-name David
 docker compose run --rm web python manage.py seed_demo_conversation \
   --workflow internal_mobility_v1 --employee-name Priya \
   --current-location Berlin --new-location Lisbon
-
-# In Spanish
 docker compose run --rm web python manage.py seed_demo_conversation --language es
 ```
 
-Or start one straight from the browser: `/chat/new/?workflow=internal_mobility_v1&employee_name=Priya&current_location=Berlin&new_location=Lisbon&language=es`
+Conversations can also be started straight from a URL — this is what the landing page links to: `/chat/new/?workflow=internal_mobility_v1&employee_name=Priya&current_location=Berlin&new_location=Lisbon&language=es`
+
+</details>
+
+For the admin you need a login, since Django ships without one:
+
+```bash
+.venv/bin/python manage.py createsuperuser
+```
 
 **An `OPENROUTER_API_KEY` is required; there is no keyless mode.** Deterministic fakes live only in the test suite (`tests/support/fake_llm.py`), where the whole suite runs with no key and no network. Shipping a keyword-matching fake as a runnable default would mean a second conversation engine living outside `engine/`, and a documented quick-start that shows a reviewer a rigid keyword bot rather than the actual system.
 
@@ -138,6 +149,8 @@ Three things stay fixed regardless of language, and each is a deliberate choice:
 - **The summary is written in English.** The conversation is for the employee; the summary and the structured record are for an operations team triaging a queue, and a queue of summaries in mixed languages is not triageable. See `llm_providers/prompts.py::OPERATOR_LANGUAGE`.
 
 Adding a language is one entry in each workflow's `opening_messages` plus, for voice, one line in `voice/pipeline.py::_DEEPGRAM_LANGUAGES`. The greeting is the only string a human has to translate — everything else is instructed.
+
+**The language is chosen when the conversation starts, not negotiated during it**, which is why the landing page offers each workflow in each language rather than one button. That is a real constraint on voice and a deliberate simplification on text. On voice, the language configures three separate things — Deepgram's model, the reply prompt, and the ElevenLabs voice — and Deepgram is configured once when the pipeline is built, before any turn runs. `nova-3` does support `language=multi` for code-switching, but it would only fix the *listening* half: the bot would understand Spanish and keep answering in English, which is worse than either consistent option. Choosing up front keeps all three in agreement. See "Description of potential improvements" for what negotiating it would take.
 
 ### The engine mechanism
 
@@ -278,6 +291,7 @@ Deferred deliberately, each for a stated reason rather than by omission:
 
 - **An eval harness over the workflows.** The most valuable missing piece, and the honest answer to "which model should this run on." Model choice is currently a config value picked by judgement; it should be picked by measurement. The substrate already exists — `ConversationEvent` records every slot transition, so a run is scoreable without a human reading transcripts. The shape: a set of fixed transcripts per workflow (the same scenarios the branching tests cover — clean answers, multi-slot answers, revisions, refusals, ambiguity), replayed against each candidate model N times, scored on slot-level extraction accuracy, `answered_without_value` rate, `LLMFailure` rate, turns-to-completion, and cost/latency per conversation. That turns `OPENROUTER_MODEL` from a guess into a ranked decision, catches prompt regressions that unit tests structurally cannot, and is the only way to know whether a cheap fast model is *good enough* for the voice path — where latency matters most and a large model costs the most. It also generalises: every workflow added to the platform gets scored by the same harness.
 - **A typed context model per workflow.** The clearest remaining rough edge, and the one the second workflow exposed. `ConversationState.context` is an untyped dict validated by nothing, yet it feeds the opening message — so a missing `employee_name` is a `KeyError` at conversation start rather than a validation error at seed time. Worse, three places now encode per-workflow knowledge of what belongs in it: `SEED_CONTEXT_PARAMS` in `chat/views.py`, and an `if workflow.name == ...` in both `seed_demo_conversation` and `voice/bot.py`. A `context_model: type[BaseModel]` on `WorkflowDefinition` would fix all of it at once — seed entry points could build context generically by introspecting the model's fields, bad input would fail loudly at the boundary, and adding a workflow would stop requiring edits in three unrelated files. Deferred because it changes a platform type and the current version is honest about its limits, not because it's hard.
+- **Language negotiated in the conversation rather than seeded before it.** Today `context["language"]` is set when the conversation is created. The natural version is that an employee simply answers in Spanish, or asks for it, and the agent follows. The two surfaces are not equally far from this, which is the interesting part. **Text is nearly there**: the language is read from `context` at prompt-build time on every turn, so nothing structural blocks a switch — it needs the extraction call to return an optional `language` field that `TurnEngine` writes to context and emits an event for. Reusing the existing extraction call means no added latency, but because extraction runs *concurrently* with the streaming reply, a switch can only take effect on the following turn: one more sentence in the old language, then the new one. **Voice cannot do it at all** without rebuilding the STT service mid-call, since Deepgram is configured when the pipeline is built. `nova-3`'s `language=multi` would solve the listening half — and is worth adopting on its own merit, because a caller seeded as English who answers `"sí, el quince"` is currently transcribed as garbage rather than merely answered in the wrong language — but the reply language and the TTS voice would still need to change, and the honest conclusion is that mid-call switching is a different feature from mid-chat switching. Deferred because a half-working switch is worse than a clear choice at the start, not because either half is hard.
 - **A third workflow with a different shape.** The two that exist are both "ask a person some questions and record the answers." Something genuinely different — a workflow where an earlier answer determines whether a later question is *legal* rather than merely relevant — would be the real test of whether the slot machine generalises, and is the case where the README's own argument says a node graph would win.
 - **Streaming the reply into the chat page.** The seam already exists: `ConversationRunner.advance` takes an `on_reply_chunk` callback, which voice uses to push tokens into TTS. Chat passes `None` and waits for the finished text. Wiring it to SSE would show text arriving word by word instead of a typing indicator — presentation work on an interface that is already there.
 - **Retention, deletion and access control.** The largest deliberate gap, and the one most specific to this domain: this system stores medical clearance status against named employees, which is **GDPR Article 9 special-category data**. Three things are missing. (1) `/chat/<uuid>/` is unauthenticated — an unguessable URL is not access control, and production needs signed short-lived links for employees and SSO with role-based access for HR. (2) Nothing expires. The structured record plausibly lives as long as the employment relationship, but the *transcript* — where free-text disclosure actually lands — should not; the shape is an `expires_at` column plus a job that redacts transcripts and free-text slot values while keeping the aggregate record, and a `redacted_at` marker so removal is visible rather than indistinguishable from never having collected it. (3) Transcripts reach OpenRouter and audio reaches Deepgram/ElevenLabs, each a processor needing a DPA and a no-retention setting — a procurement decision as much as a technical one, and harder because OpenRouter routes across upstream providers. None of this is hard to build; all of it needs decisions from a customer's legal team rather than from a take-home.

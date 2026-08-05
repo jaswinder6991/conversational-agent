@@ -143,6 +143,30 @@ async def bot(runner_args) -> None:
     await PipelineRunner(handle_sigint=True).run(worker)
 
 
+RUNNER_PORT = 7860
+
+
+def _require_free_port(port: int = RUNNER_PORT) -> None:
+    """A call is one process, and the previous one does not always die.
+
+    pipecat's runner reports this as `[Errno 48] error while attempting to bind`
+    after a page of startup logging, which reads like a crash rather than "the
+    last bot is still running". Worse, a browser tab left open holds the old
+    session alive and makes it ignore SIGTERM, so the obvious fix looks like it
+    failed."""
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            sys.exit(
+                f"port {port} is already in use — an earlier voice bot is probably still "
+                f"running.\nClose any open playground tab, then:  lsof -ti:{port} | xargs kill -9"
+            )
+
+
 def _require_keys() -> None:
     missing = [
         name
@@ -173,6 +197,7 @@ def main() -> None:
     args, _ = parser.parse_known_args()
 
     _require_keys()
+    _require_free_port()
 
     if args.conversation_id:
         _CONVERSATION_ID = UUID(args.conversation_id)

@@ -1,9 +1,12 @@
 from django.contrib import admin
 from django.urls import include, path
-from django.views.generic import RedirectView
+
+from chat import views
 
 urlpatterns = [
     path("admin/", admin.site.urls),
     path("chat/", include("chat.urls")),
-    path("", RedirectView.as_view(url="/chat/new/", permanent=False)),
+    # `/` is a read-only index of every entry point. It used to redirect to
+    # /chat/new/, which meant opening the root URL created a conversation.
+    path("", views.home, name="home"),
 ]
