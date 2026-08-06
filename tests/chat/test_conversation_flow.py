@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from datetime import date, timedelta
 
 import pytest
 from django.test import Client
@@ -9,6 +10,16 @@ from django.urls import reverse
 from persistence_django.models import Conversation
 
 pytestmark = pytest.mark.django_db
+
+# `return_date` is validated against a window around today, so these move with
+# the clock rather than ageing into failures.
+EXPECTED_RETURN = (date.today() + timedelta(days=21)).isoformat()
+REVISED_RETURN = (date.today() + timedelta(days=35)).isoformat()
+
+# One answer per open slot, in workflow declaration order. The conditional slots
+# (return_delay_reason, accommodation_details, weekly_hours, callback_number)
+# never open on this path, so they get no answer.
+HAPPY_PATH = ["yes", EXPECTED_RETURN, "yes", "no", "morning", "no"]
 
 
 def _start(client: Client, employee_name="David") -> Conversation:
@@ -34,15 +45,15 @@ def test_expected_return_date_is_reachable_and_produces_delayed_status(client):
     query param a reviewer or the seed command would use."""
     url = (
         reverse("chat:new_conversation")
-        + "?employee_name=David&expected_return_date=2026-08-14"
+        + f"?employee_name=David&expected_return_date={EXPECTED_RETURN}"
     )
     response = client.get(url)
     conversation_id = response["Location"].rstrip("/").split("/")[-1]
     row = Conversation.objects.get(id=conversation_id)
-    assert row.context["expected_return_date"] == "2026-08-14"
+    assert row.context["expected_return_date"] == EXPECTED_RETURN
 
     conv_url = reverse("chat:conversation", args=[row.id])
-    for answer in ["yes", "2026-08-28", "yes", "no", "no"]:  # revised, later date
+    for answer in ["yes", REVISED_RETURN, "yes", "no", "morning", "no"]:  # revised, later date
         row.refresh_from_db()
         client.post(conv_url, {"message": answer, "turn_index": row.turn_index})
 
@@ -63,11 +74,8 @@ def test_full_conversation_completes_and_produces_structured_output(client):
     url = reverse("chat:conversation", args=[row.id])
 
     # The injected fake answers one open slot per turn, in workflow declaration
-    # order: availability_confirmed, return_date, medical_clearance,
-    # accommodation_needed, (accommodation_details skipped since not needed),
-    # manager_callback_requested.
-    answers = ["yes", "2026-08-21", "yes", "no", "no"]
-    for answer in answers:
+    # order.
+    for answer in HAPPY_PATH:
         row.refresh_from_db()
         response = client.post(url, {"message": answer, "turn_index": row.turn_index})
         assert response.status_code == 302
@@ -127,7 +135,7 @@ def test_consecutive_htmx_turns_keep_advancing(client):
     # Never re-read turn_index from the DB — read it back out of the rendered
     # fragment, exactly as the browser would.
     turn_index = row.turn_index
-    for answer in ["yes", "2026-08-21", "yes"]:
+    for answer in HAPPY_PATH[:3]:
         response = client.post(url, {"message": answer, "turn_index": turn_index}, headers=headers)
         assert response.status_code == 200
         match = re.search(rb'name="turn_index"[^>]*value="(\d+)"', response.content)
@@ -164,7 +172,7 @@ def test_htmx_and_plain_post_render_the_same_conversation_markup(client):
 def test_posting_to_a_completed_conversation_is_a_no_op(client):
     row = _start(client)
     url = reverse("chat:conversation", args=[row.id])
-    for answer in ["yes", "2026-08-21", "yes", "no", "no"]:
+    for answer in HAPPY_PATH:
         row.refresh_from_db()
         client.post(url, {"message": answer, "turn_index": row.turn_index})
 

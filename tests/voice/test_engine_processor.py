@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import date, timedelta
 
 import pytest
 from pipecat.frames.frames import (
@@ -160,7 +161,11 @@ async def test_unexpected_errors_do_not_escape(processor, pushed, monkeypatch):
 
 async def test_completed_conversation_ends_the_call(processor, pushed, store, workflows):
     conversation_id = processor._conversation_id
-    for answer in ["yes", "2026-08-21", "yes", "no", "no"]:
+    # One answer per open slot, in declaration order, skipping the ones that
+    # never open. The date is relative because `return_date` is validated
+    # against a window around today.
+    return_date = (date.today() + timedelta(days=15)).isoformat()
+    for answer in ["yes", return_date, "yes", "no", "morning", "no"]:
         state = await store.load_state(conversation_id)
         if state.is_complete:
             break

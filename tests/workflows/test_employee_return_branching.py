@@ -7,7 +7,13 @@ from engine.exceptions import LLMFailure
 from engine.schema import FinalSynthesis, SlotExtraction
 from engine.state import SlotStatus
 from llm_providers.fake_provider import ScriptedFakeLLMProvider, TurnScript
-from tests.workflows.conftest import make_engine, make_finalizer, msg
+from tests.workflows.conftest import (
+    REVISED_RETURN,
+    SCHEDULED_RETURN,
+    make_engine,
+    make_finalizer,
+    msg,
+)
 
 TRANSCRIPT_SEED = [msg("agent", "Hi David, this is an automated check-in ahead of your return to work.")]
 
@@ -32,9 +38,10 @@ async def test_happy_path_all_slots_filled_in_one_turn(workflow, initial_state):
         turn_script=[
             TurnScript(agent_message="Perfect, thanks David — that's everything!", extractions=[
                     _answer("availability_confirmed", True),
-                    _answer("return_date", "2026-08-14"),
+                    _answer("return_date", SCHEDULED_RETURN),
                     _answer("medical_clearance", True),
                     _answer("accommodation_needed", False),
+                    _answer("shift_preference", "morning"),
                     _answer("manager_callback_requested", False),
                 ])
         ],
@@ -53,18 +60,27 @@ async def test_happy_path_all_slots_filled_in_one_turn(workflow, initial_state):
         "return_date",
         "medical_clearance",
         "accommodation_needed",
+        "shift_preference",
         "manager_callback_requested",
     }
+    # The three conditional slots never opened, so the record says nothing
+    # about them rather than saying no.
+    for conditional in ("return_delay_reason", "weekly_hours", "callback_number"):
+        assert outcome.new_state.slots[conditional].status == SlotStatus.NOT_APPLICABLE, conditional
     assert outcome.new_state.slots["accommodation_details"].status == SlotStatus.NOT_APPLICABLE
 
     output = (await make_finalizer(fake).finalize(outcome.new_state, workflow, TRANSCRIPT_SEED)).output
     assert output["employee_name"] == "David"
     assert output["return_status"] == "scheduled"
-    assert output["return_date"] == "2026-08-14"
+    assert output["return_date"] == SCHEDULED_RETURN
     assert output["medical_clearance"] is True
     assert output["requires_accommodation"] is False
     assert output["accommodation_details"] is None
     assert output["manager_follow_up"] is False
+    assert output["shift_preference"] == "morning"
+    assert output["weekly_hours"] is None
+    assert output["callback_number"] is None
+    assert output["review_flags"] == []
     assert output["sentiment"] == "positive"
 
 
@@ -76,13 +92,14 @@ async def test_delayed_return_is_a_re_fill_not_a_new_slot(workflow, initial_stat
         turn_script=[
             TurnScript(agent_message="Got it — and would you like your manager to call you back?", extractions=[
                     _answer("availability_confirmed", True),
-                    _answer("return_date", "2026-08-14"),
+                    _answer("return_date", SCHEDULED_RETURN),
                     _answer("medical_clearance", True),
                     _answer("accommodation_needed", False),
                     _unresolved("manager_callback_requested"),
                 ]),
             TurnScript(agent_message="Understood, noted the new date. Thanks David!", extractions=[
-                    _answer("return_date", "2026-08-28"),
+                    _answer("return_date", REVISED_RETURN),
+                    _answer("shift_preference", "morning"),
                     _answer("manager_callback_requested", False),
                 ]),
         ]
@@ -91,13 +108,13 @@ async def test_delayed_return_is_a_re_fill_not_a_new_slot(workflow, initial_stat
 
     outcome1 = await engine.handle_turn(initial_state, workflow, TRANSCRIPT_SEED + [msg("user", "not sure yet")])
     assert outcome1.is_complete is False
-    assert outcome1.new_state.slots["return_date"].value == date(2026, 8, 14)
+    assert outcome1.new_state.slots["return_date"].value == date.fromisoformat(SCHEDULED_RETURN)
 
     outcome2 = await engine.handle_turn(
-        outcome1.new_state, workflow, TRANSCRIPT_SEED + [msg("user", "actually it's pushed to Aug 28, no callback needed")]
+        outcome1.new_state, workflow, TRANSCRIPT_SEED + [msg("user", "actually it's pushed back a fortnight, no callback needed")]
     )
     assert outcome2.is_complete is True
-    assert outcome2.new_state.slots["return_date"].value == date(2026, 8, 28)
+    assert outcome2.new_state.slots["return_date"].value == date.fromisoformat(REVISED_RETURN)
 
     return_date_fills = [
         e for e in outcome1.events + outcome2.events
@@ -107,7 +124,7 @@ async def test_delayed_return_is_a_re_fill_not_a_new_slot(workflow, initial_stat
 
     output = (await make_finalizer(fake).finalize(outcome2.new_state, workflow, TRANSCRIPT_SEED)).output
     assert output["return_status"] == "delayed"
-    assert output["return_date"] == "2026-08-28"
+    assert output["return_date"] == REVISED_RETURN
 
 
 # 3. Not medically cleared --------------------------------------------------------
@@ -118,9 +135,10 @@ async def test_not_medically_cleared_flags_manager_follow_up_regardless_of_callb
         turn_script=[
             TurnScript(agent_message="Thanks for letting us know, David.", extractions=[
                     _answer("availability_confirmed", True),
-                    _answer("return_date", "2026-08-14"),
+                    _answer("return_date", SCHEDULED_RETURN),
                     _answer("medical_clearance", False),
                     _answer("accommodation_needed", False),
+                    _answer("shift_preference", "morning"),
                     _answer("manager_callback_requested", False),
                 ])
         ]
@@ -142,10 +160,13 @@ async def test_refusal_marks_refused_with_no_retry(workflow, initial_state):
         turn_script=[
             TurnScript(agent_message="Got it — what accommodation would help?", extractions=[
                     _answer("availability_confirmed", True),
-                    _answer("return_date", "2026-08-14"),
+                    _answer("return_date", SCHEDULED_RETURN),
                     _answer("medical_clearance", True),
                     _answer("accommodation_needed", True),
+                    _answer("weekly_hours", 20),
+                    _answer("shift_preference", "morning"),
                     _answer("manager_callback_requested", True),
+                    _answer("callback_number", "+34 600 123 456"),
                 ]),
             TurnScript(agent_message="No problem, we won't ask again.", extractions=[_refused("accommodation_details")]),
         ]
@@ -175,10 +196,11 @@ async def test_topic_change_re_asks_instead_of_dropping_the_slot(workflow, initi
                     _unresolved("return_date"),
                     _answer("medical_clearance", True),
                     _answer("accommodation_needed", False),
+                    _answer("shift_preference", "morning"),
                     _answer("manager_callback_requested", False),
                 ],
             ),
-            TurnScript(agent_message="Great, thanks David!", extractions=[_answer("return_date", "2026-08-14")]),
+            TurnScript(agent_message="Great, thanks David!", extractions=[_answer("return_date", SCHEDULED_RETURN)]),
         ]
     )
     engine = make_engine(fake)
@@ -188,7 +210,7 @@ async def test_topic_change_re_asks_instead_of_dropping_the_slot(workflow, initi
     assert outcome1.new_state.slots["return_date"].status == SlotStatus.NEEDS_CLARIFICATION
     assert outcome1.is_complete is False
 
-    outcome2 = await engine.handle_turn(outcome1.new_state, workflow, TRANSCRIPT_SEED + [msg("user", "sorry, Aug 14")])
+    outcome2 = await engine.handle_turn(outcome1.new_state, workflow, TRANSCRIPT_SEED + [msg("user", "sorry, in three weeks")])
     assert outcome2.new_state.slots["return_date"].status == SlotStatus.FILLED
     assert outcome2.is_complete is True
 
@@ -204,6 +226,7 @@ async def test_ambiguous_answer_defers_after_max_attempts(workflow, initial_stat
                     _unresolved("return_date"),
                     _answer("medical_clearance", True),
                     _answer("accommodation_needed", False),
+                    _answer("shift_preference", "morning"),
                     _answer("manager_callback_requested", False),
                 ]),
             TurnScript(agent_message="No worries, we'll follow up on the exact date later.", extractions=[_unresolved("return_date")]),
@@ -249,7 +272,8 @@ async def test_open_slots_are_ordered_by_workflow_declaration_not_dict_order(wor
     engine = make_engine(fake)
     await engine.handle_turn(initial_state, workflow, TRANSCRIPT_SEED + [msg("user", "hi")])
 
-    expected_order = [s.name for s in workflow.slots if s.name != "accommodation_details"]
+    conditional = {"return_delay_reason", "accommodation_details", "weekly_hours", "callback_number"}
+    expected_order = [s.name for s in workflow.slots if s.name not in conditional]
     actual_order = fake.calls[0]["open_slots"]
     assert actual_order == expected_order
 
@@ -267,9 +291,10 @@ async def test_deferred_accommodation_is_unknown_not_a_false_no(workflow, initia
         turn_script=[
             TurnScript(agent_message="Sorry, could you clarify if you'll need any accommodation?", extractions=[
                     _answer("availability_confirmed", True),
-                    _answer("return_date", "2026-08-14"),
+                    _answer("return_date", SCHEDULED_RETURN),
                     _answer("medical_clearance", True),
                     _unresolved("accommodation_needed"),
+                    _answer("shift_preference", "morning"),
                     _answer("manager_callback_requested", False),
                 ]),
             TurnScript(agent_message="No worries, we'll follow up on that separately.", extractions=[_unresolved("accommodation_needed")]),
@@ -296,9 +321,10 @@ async def test_deferred_medical_clearance_is_unknown_and_flags_follow_up(workflo
         turn_script=[
             TurnScript(agent_message="Could you confirm your medical clearance status?", extractions=[
                     _answer("availability_confirmed", True),
-                    _answer("return_date", "2026-08-14"),
+                    _answer("return_date", SCHEDULED_RETURN),
                     _unresolved("medical_clearance"),
                     _answer("accommodation_needed", False),
+                    _answer("shift_preference", "morning"),
                     _answer("manager_callback_requested", False),
                 ]),
             TurnScript(agent_message="No worries, we'll follow up on that separately.", extractions=[_unresolved("medical_clearance")]),
@@ -321,9 +347,10 @@ async def test_llm_failure_recovers_on_next_turn(workflow, initial_state):
             TurnScript(reply_error=LLMFailure("upstream 503")),
             TurnScript(agent_message="Thanks David!", extractions=[
                     _answer("availability_confirmed", True),
-                    _answer("return_date", "2026-08-14"),
+                    _answer("return_date", SCHEDULED_RETURN),
                     _answer("medical_clearance", True),
                     _answer("accommodation_needed", False),
+                    _answer("shift_preference", "morning"),
                     _answer("manager_callback_requested", False),
                 ]),
         ]
@@ -335,7 +362,12 @@ async def test_llm_failure_recovers_on_next_turn(workflow, initial_state):
     event_types = [e.event_type for e in outcome1.events]
     assert EventType.LLM_ERROR in event_types
     assert EventType.LLM_RETRY in event_types
-    assert all(s.status == SlotStatus.OPEN for name, s in outcome1.new_state.slots.items() if name != "accommodation_details")
+    conditional = {"return_delay_reason", "accommodation_details", "weekly_hours", "callback_number"}
+    assert all(
+        s.status == SlotStatus.OPEN
+        for name, s in outcome1.new_state.slots.items()
+        if name not in conditional
+    )
 
     outcome2 = await engine.handle_turn(outcome1.new_state, workflow, TRANSCRIPT_SEED + [msg("user", "hi, all good")])
     assert outcome2.is_complete is True
@@ -356,10 +388,12 @@ async def test_one_utterance_can_answer_a_gating_slot_and_the_slot_it_gates(work
                 agent_message="Got it, I'll note that down.",
                 extractions=[
                     _answer("availability_confirmed", True),
-                    _answer("return_date", "2026-08-14"),
+                    _answer("return_date", SCHEDULED_RETURN),
                     _answer("medical_clearance", True),
                     _answer("accommodation_needed", True),
                     _answer("accommodation_details", "avoid prolonged standing"),
+                    _answer("weekly_hours", 20),
+                    _answer("shift_preference", "morning"),
                     _answer("manager_callback_requested", False),
                 ],
             )
@@ -381,4 +415,5 @@ async def test_one_utterance_can_answer_a_gating_slot_and_the_slot_it_gates(work
     output = (await make_finalizer(fake).finalize(outcome.new_state, workflow, TRANSCRIPT_SEED)).output
     assert output["requires_accommodation"] is True
     assert output["accommodation_details"] == "avoid prolonged standing"
+    assert output["weekly_hours"] == 20
     assert output["manager_follow_up"] is True
