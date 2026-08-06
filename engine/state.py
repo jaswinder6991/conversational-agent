@@ -23,6 +23,18 @@ class SlotState(BaseModel):
     value: Any | None = None
     attempts: int = 0
 
+    last_error: str | None = None
+    """Why the most recent attempt at this slot didn't land, in words that can
+    be said out loud.
+
+    This is not diagnostics. It is fed back into the next turn's prompt (see
+    `prompts._open_slots_block`), so the agent can explain the problem rather
+    than re-asking the same question in the same words until the slot is
+    `DEFERRED`.
+
+    Cleared when the slot fills, so a value that eventually landed leaves no
+    stale complaint behind for the model to apologise about."""
+
 
 class Message(BaseModel):
     role: Literal["agent", "user", "system"]

@@ -9,8 +9,45 @@ from engine.workflow import SlotDefinition, WorkflowDefinition
 _ROLE_MAP = {"agent": "assistant", "user": "user", "system": "system"}
 
 
-def _open_slots_block(open_slots: list[SlotDefinition]) -> str:
-    return "\n".join(f"- {slot.name}: {slot.description}" for slot in open_slots)
+def _open_slots_block(
+    open_slots: list[SlotDefinition], clarifications: dict[str, str] | None = None
+) -> str:
+    """The outstanding questions, and — for any that was just rejected — what
+    was wrong with the last answer.
+
+    A slot whose value fails validation goes to NEEDS_CLARIFICATION, which is
+    still open, so without the second half it would render identically to a
+    slot nobody has asked about yet. The model would ask the same question in
+    the same words, get the same answer, and the slot would be DEFERRED after
+    three rounds of a loop it cannot win. Validation that cannot explain itself
+    always loses."""
+    clarifications = clarifications or {}
+    lines = []
+    for slot in open_slots:
+        lines.append(f"- {slot.name}: {slot.description}")
+        reason = clarifications.get(slot.name)
+        if reason:
+            lines.append(
+                f"  You already tried to record this and it did not stick: {reason}. "
+                "Ask again, but say briefly what the problem was instead of "
+                "repeating the question word for word."
+            )
+    return "\n".join(lines)
+
+
+def _readback_block(open_slots: list[SlotDefinition]) -> str:
+    """Slots where being able to prove the shape is right isn't the same as
+    being able to prove the value is. See `SlotDefinition.readback`."""
+    names = [slot.name for slot in open_slots if slot.readback]
+    if not names:
+        return ""
+    return (
+        "\n\nOnce the user gives you a value for any of "
+        + ", ".join(names)
+        + ", repeat it back to them once and ask them to confirm it before you move "
+        "on. Say it in the way a person would read it aloud, in groups, not as one "
+        "run of digits."
+    )
 
 
 def _known_slots_block(known_slots: list[KnownSlot]) -> str:
@@ -72,6 +109,7 @@ def build_reply_system_prompt(
     known_slots: list[KnownSlot] | None = None,
     today: date | None = None,
     language: str = "en",
+    clarifications: dict[str, str] | None = None,
 ) -> str:
     """Prompt for the *spoken* half of a turn. Says nothing about tools or
     schemas — this call streams plain prose straight into TTS, and any mention
@@ -85,8 +123,9 @@ def build_reply_system_prompt(
         f"{_speak_language_block(language)}\n\n"
         f"{_today_block(today)}\n\n"
         "You still need to find out:\n"
-        f"{_open_slots_block(open_slots)}"
-        f"{known_section}\n\n"
+        f"{_open_slots_block(open_slots, clarifications)}"
+        f"{known_section}"
+        f"{_readback_block(open_slots)}\n\n"
         "Reply with your next spoken turn only — one or two short, warm, natural "
         "sentences. This is read aloud, so use no markdown, no bullet points, no "
         "lists and no headings. Ask about at most two of the outstanding items at "
@@ -102,6 +141,7 @@ def build_extraction_system_prompt(
     known_slots: list[KnownSlot] | None = None,
     today: date | None = None,
     language: str = "en",
+    clarifications: dict[str, str] | None = None,
 ) -> str:
     """Prompt for the *structured* half of a turn. Runs off the critical path
     against the same transcript, and is the only call that emits a tool call."""
@@ -128,7 +168,7 @@ def build_extraction_system_prompt(
         "Do not write a reply — another call handles that.\n\n"
         "Still outstanding (the user may answer more than one at once, or answer "
         "something they weren't asked yet — only report what they actually said):\n"
-        f"{_open_slots_block(open_slots)}"
+        f"{_open_slots_block(open_slots, clarifications)}"
         f"{known_section}\n\n"
         "Call the submit_slot_extractions tool. For each slot you have new information "
         "about, set resolution to 'answered' with a value, 'unresolved' if their answer "

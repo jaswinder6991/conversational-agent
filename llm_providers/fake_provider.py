@@ -91,10 +91,11 @@ class ScriptedFakeLLMProvider:
         transcript: list[Message],
         open_slots: list[SlotDefinition],
         known_slots: list[KnownSlot] | None = None,
+        clarifications: dict[str, str] | None = None,
         workflow: WorkflowDefinition,
         language: str = "en",
     ) -> AsyncIterator[str]:
-        self._record("stream_reply", transcript, open_slots, known_slots, language)
+        self._record("stream_reply", transcript, open_slots, known_slots, language, clarifications)
         turn = self._turn_for("stream_reply", transcript, open_slots)
         if turn.reply_error is not None:
             raise turn.reply_error
@@ -108,10 +109,11 @@ class ScriptedFakeLLMProvider:
         transcript: list[Message],
         open_slots: list[SlotDefinition],
         known_slots: list[KnownSlot] | None = None,
+        clarifications: dict[str, str] | None = None,
         workflow: WorkflowDefinition,
         language: str = "en",
     ) -> SlotExtractions:
-        self._record("extract_slots", transcript, open_slots, known_slots, language)
+        self._record("extract_slots", transcript, open_slots, known_slots, language, clarifications)
         turn = self._turn_for("extract_slots", transcript, open_slots)
         if turn.extraction_error is not None:
             raise turn.extraction_error
@@ -130,7 +132,9 @@ class ScriptedFakeLLMProvider:
             raise self._final_synthesis
         return self._final_synthesis
 
-    def _record(self, method, transcript, open_slots, known_slots, language="en") -> None:
+    def _record(
+        self, method, transcript, open_slots, known_slots, language="en", clarifications=None
+    ) -> None:
         self.calls.append(
             {
                 "method": method,
@@ -138,6 +142,12 @@ class ScriptedFakeLLMProvider:
                 "open_slots": [s.name for s in open_slots],
                 "known_slots": [s.name for s in known_slots or []],
                 "language": language,
+                # Recorded, not acted on. A scripted fake returns what it was
+                # scripted with whatever it is asked, so the only way to assert
+                # a rejection reason reached the model is to check what it was
+                # handed — which is exactly the gap that let the original bug
+                # sit behind green tests.
+                "clarifications": dict(clarifications or {}),
             }
         )
 

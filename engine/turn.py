@@ -44,6 +44,14 @@ class TurnPlan(BaseModel):
     state: ConversationState
     open_slots: list[SlotDefinition] = Field(default_factory=list)
     known_slots: list[KnownSlot] = Field(default_factory=list)
+    clarifications: dict[str, str] = Field(default_factory=dict)
+    """Slot name -> why the last attempt at it was rejected.
+
+    Only ever populated for slots that are also in `open_slots`; it is the
+    difference between "ask this" and "ask this again, and say what was wrong".
+    Carried on the plan rather than read off `state` inside the prompt builders
+    so that prompts stay a pure function of their arguments."""
+
     events: list[ConversationEvent] = Field(default_factory=list)
     is_complete: bool = False
     """True when there was nothing left to ask — the caller must not call the
@@ -103,6 +111,7 @@ class TurnEngine:
                 transcript=transcript,
                 open_slots=plan.open_slots,
                 known_slots=plan.known_slots,
+                clarifications=plan.clarifications,
                 workflow=workflow,
                 language=language,
             )
@@ -114,6 +123,7 @@ class TurnEngine:
                 transcript=transcript,
                 open_slots=plan.open_slots,
                 known_slots=plan.known_slots,
+                clarifications=plan.clarifications,
                 workflow=workflow,
                 language=language,
             ):
@@ -164,6 +174,11 @@ class TurnEngine:
             state=state,
             open_slots=open_slots,
             known_slots=self._known_slots(state, workflow),
+            clarifications={
+                slot_def.name: state.slots[slot_def.name].last_error
+                for slot_def in open_slots
+                if state.slots[slot_def.name].last_error
+            },
             events=events,
         )
 
@@ -271,14 +286,24 @@ class TurnEngine:
             return self._event(state, EventType.SLOT_REFUSED, slot_def.name)
 
         if extraction.resolution == "unresolved":
-            return self._mark_unresolved(state, slot_state, detail={"reason": "llm_marked_unresolved"})
+            return self._mark_unresolved(
+                state,
+                slot_state,
+                detail={"reason": "llm_marked_unresolved"},
+                explanation="their last answer was not clear enough to record",
+            )
 
         # 'answered' with no value: the model believes it got an answer but sent
         # nothing usable. Logged distinctly from a genuine 'unresolved' because
         # the two need opposite fixes — this one is a schema/prompt problem on
         # our side, not an ambiguous user.
         if extraction.value is None:
-            return self._mark_unresolved(state, slot_state, detail={"reason": "answered_without_value"})
+            return self._mark_unresolved(
+                state,
+                slot_state,
+                detail={"reason": "answered_without_value"},
+                explanation="their last answer did not come through with a usable value",
+            )
 
         try:
             cleaned = slot_def.validate_value(extraction.value)
@@ -287,17 +312,39 @@ class TurnEngine:
                 state,
                 slot_state,
                 detail={"reason": "validation_failed", "rejected_value": _jsonable(extraction.value), "error": str(exc)},
+                explanation=str(exc),
             )
 
         slot_state.value = cleaned
         slot_state.status = SlotStatus.FILLED
         slot_state.attempts = 0
-        return self._event(state, EventType.SLOT_FILLED, slot_def.name, detail={"value": _jsonable(cleaned)})
+        # A slot that eventually landed must not keep complaining about how it
+        # got there — the next prompt would ask the model to explain a problem
+        # that is already resolved.
+        slot_state.last_error = None
+        detail = {"value": _jsonable(cleaned)}
+        # The raw value too, when normalising changed it. "mornings" becomes
+        # `morning`, a spoken number becomes `+34...`, and this event log is the
+        # only place the record and the transcript can be compared.
+        raw = _jsonable(extraction.value)
+        if raw != detail["value"]:
+            detail["raw"] = raw
+        return self._event(state, EventType.SLOT_FILLED, slot_def.name, detail=detail)
 
     def _mark_unresolved(
-        self, state: ConversationState, slot_state: SlotState, detail: dict | None = None
+        self,
+        state: ConversationState,
+        slot_state: SlotState,
+        detail: dict | None = None,
+        explanation: str | None = None,
     ) -> ConversationEvent:
+        """`explanation` is the half of this the *user* eventually hears.
+
+        `detail` goes to the event log for whoever is debugging; `explanation`
+        goes onto the slot and from there into the next turn's prompt, so the
+        agent asks again knowing what was wrong with the last answer."""
         slot_state.attempts += 1
+        slot_state.last_error = explanation
         if slot_state.attempts >= self._max_attempts_per_slot:
             slot_state.status = SlotStatus.DEFERRED
             return self._event(state, EventType.SLOT_DEFERRED, slot_state.name, detail=detail)

@@ -37,7 +37,20 @@ class SlotDefinition(BaseModel):
 
     validate_value: Callable[[Any], Any]
     """Raise ValidationFailure (or any exception) to reject a value; otherwise
-    return the cleaned value to store."""
+    return the cleaned value to store.
+
+    The exception's message is shown to the model on the next turn so it can
+    explain the problem, so write it as something sayable — see
+    `workflows/common.py`."""
+
+    readback: bool = False
+    """Have the agent repeat this value back once, before moving on.
+
+    For values where a validator can prove the shape is right but not that the
+    content is. A phone number that loses a digit fails a length check; one
+    with two digits transposed passes everything and is simply the wrong
+    number. No amount of validation catches that — a human confirming it does,
+    which is why every real phone system reads digits back."""
 
 
 class WorkflowDefinition(BaseModel):

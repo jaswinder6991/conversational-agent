@@ -34,6 +34,7 @@ class LLMProvider(Protocol):
         transcript: list[Message],
         open_slots: list[SlotDefinition],
         known_slots: list[KnownSlot],
+        clarifications: dict[str, str] | None = None,
         workflow: WorkflowDefinition,
         language: str = DEFAULT_LANGUAGE,
     ) -> AsyncIterator[str]:
@@ -42,7 +43,10 @@ class LLMProvider(Protocol):
 
         `language` is the conversation's language, from `context`. It changes
         what the agent *speaks*, not what the engine stores — slot values are
-        normalised the same way regardless."""
+        normalised the same way regardless.
+
+        `clarifications` maps an open slot to why its last answer was rejected.
+        It is what turns a re-ask into an explanation."""
         ...
 
     async def extract_slots(
@@ -51,6 +55,7 @@ class LLMProvider(Protocol):
         transcript: list[Message],
         open_slots: list[SlotDefinition],
         known_slots: list[KnownSlot],
+        clarifications: dict[str, str] | None = None,
         workflow: WorkflowDefinition,
         language: str = DEFAULT_LANGUAGE,
     ) -> SlotExtractions:

@@ -79,6 +79,7 @@ class OpenRouterLLMProvider:
         transcript: list[Message],
         open_slots: list[SlotDefinition],
         known_slots: list[KnownSlot],
+        clarifications: dict[str, str] | None = None,
         workflow: WorkflowDefinition,
         language: str = DEFAULT_LANGUAGE,
     ) -> AsyncIterator[str]:
@@ -86,7 +87,10 @@ class OpenRouterLLMProvider:
         natural text, which is what made the old single-call design unable to
         say anything until the whole structured payload had been generated."""
         messages = messages_to_openai(
-            transcript, build_reply_system_prompt(workflow, open_slots, known_slots, language=language)
+            transcript,
+            build_reply_system_prompt(
+                workflow, open_slots, known_slots, language=language, clarifications=clarifications
+            ),
         )
         try:
             stream = await self._client.chat.completions.create(
@@ -107,6 +111,7 @@ class OpenRouterLLMProvider:
         transcript: list[Message],
         open_slots: list[SlotDefinition],
         known_slots: list[KnownSlot],
+        clarifications: dict[str, str] | None = None,
         workflow: WorkflowDefinition,
         language: str = DEFAULT_LANGUAGE,
     ) -> SlotExtractions:
@@ -114,7 +119,10 @@ class OpenRouterLLMProvider:
         entirely. Off the critical path, so forcing it costs no perceived
         latency."""
         messages = messages_to_openai(
-            transcript, build_extraction_system_prompt(workflow, open_slots, known_slots, language=language)
+            transcript,
+            build_extraction_system_prompt(
+                workflow, open_slots, known_slots, language=language, clarifications=clarifications
+            ),
         )
         arguments = await self._call_tool(messages, _EXTRACTION_TOOL, "submit_slot_extractions")
         try:
