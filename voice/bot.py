@@ -47,6 +47,7 @@ from persistence_django.store import DjangoPersistenceStore  # noqa: E402
 from voice.session import run_call  # noqa: E402
 import workflows.employee_return.definition  # noqa: F401,E402  (registers the workflow)
 import workflows.internal_mobility.definition  # noqa: F401,E402
+from workflows.internal_mobility.sites import CITY  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("voice.bot")
@@ -64,14 +65,14 @@ async def create_conversation(
     employee_name: str,
     language: str,
     expected_return_date: str | None,
-    current_location: str,
-    new_location: str,
+    city: str,
+    current_site: str,
 ) -> UUID:
     workflow = registry.get(workflow_name)
     context = {"employee_name": employee_name, "language": language}
     if workflow.name == "internal_mobility_v1":
-        context["current_location"] = current_location
-        context["new_location"] = new_location
+        context["city"] = city
+        context["current_site"] = current_site
     elif expected_return_date:
         context["expected_return_date"] = expected_return_date
 
@@ -141,8 +142,8 @@ def main() -> None:
     parser.add_argument("--employee-name", default="David", help="Used only when creating a new conversation.")
     parser.add_argument("--language", default="en", help="Conversation language: 'en' or 'es'.")
     parser.add_argument("--expected-return-date", default=None, help="employee_return only. ISO date, enables 'delayed' status.")
-    parser.add_argument("--current-location", default="Berlin", help="internal_mobility only.")
-    parser.add_argument("--new-location", default="Lisbon", help="internal_mobility only.")
+    parser.add_argument("--city", default=CITY, help="internal_mobility only.")
+    parser.add_argument("--current-site", default="Zona Franca", help="internal_mobility only.")
     # Parsed here and stashed rather than threaded through: pipecat's runner
     # owns the argument parser and calls bot() with its own arguments object.
     args, _ = parser.parse_known_args()
@@ -159,8 +160,8 @@ def main() -> None:
                 args.employee_name,
                 args.language,
                 args.expected_return_date,
-                args.current_location,
-                args.new_location,
+                args.city,
+                args.current_site,
             )
         )
         logger.info("created conversation %s", _CONVERSATION_ID)

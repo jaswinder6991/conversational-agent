@@ -16,6 +16,7 @@ from engine.turn import TurnEngine
 from llm_providers.factory import get_llm_provider
 from persistence_django.models import Conversation
 from persistence_django.store import DjangoPersistenceStore
+from workflows.internal_mobility.sites import CITY
 
 DEFAULT_WORKFLOW_NAME = "employee_return_v1"
 
@@ -35,8 +36,8 @@ SEED_CONTEXT_PARAMS = (
     # employee_return
     "expected_return_date",
     # internal_mobility
-    "current_location",
-    "new_location",
+    "city",
+    "current_site",
 )
 
 
@@ -57,7 +58,7 @@ SEED_CONTEXT_PARAMS = (
 DEMO_EMPLOYEE = "David"
 DEMO_SEEDS = {
     "employee_return_v1": {"expected_return_date": "2026-09-01"},
-    "internal_mobility_v1": {"current_location": "Berlin", "new_location": "Lisbon"},
+    "internal_mobility_v1": {"city": CITY, "current_site": "Zona Franca"},
 }
 
 LANGUAGE_NAMES = {"en": "English", "es": "Español"}
@@ -102,9 +103,8 @@ def home(request):
     """The only URL a reviewer needs to be given.
 
     Every entry point is reachable from here: both workflows, both languages,
-    chat and voice, and the admin. Deliberately read-only — `/` used to redirect
-    to `/chat/new/`, so opening the root URL created a conversation as a side
-    effect."""
+    chat and voice, and the admin. Deliberately read-only — visiting `/` must
+    never create a conversation as a side effect."""
     recent = Conversation.objects.order_by("-created_at")[:8]
     return render(
         request,

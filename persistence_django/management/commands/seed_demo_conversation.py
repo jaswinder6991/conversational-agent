@@ -6,6 +6,7 @@ from engine.state import ConversationState, Message
 from engine.turn import TurnEngine
 from llm_providers.factory import get_llm_provider
 from persistence_django.store import DjangoPersistenceStore
+from workflows.internal_mobility.sites import CITY
 
 DEFAULT_WORKFLOW = "employee_return_v1"
 
@@ -33,14 +34,14 @@ class Command(BaseCommand):
             "different date mid-conversation to see 'delayed'.",
         )
         parser.add_argument(
-            "--current-location",
-            default="Berlin",
-            help="internal_mobility only. Where the employee works today.",
+            "--city",
+            default=CITY,
+            help="internal_mobility only. The city all the sites are in.",
         )
         parser.add_argument(
-            "--new-location",
-            default="Lisbon",
-            help="internal_mobility only. The office being opened.",
+            "--current-site",
+            default="Zona Franca",
+            help="internal_mobility only. Where the employee works today.",
         )
 
     def handle(self, *args, **options):
@@ -53,8 +54,8 @@ class Command(BaseCommand):
         # everything to everything.
         context = {"employee_name": options["employee_name"], "language": options["language"]}
         if workflow.name == "internal_mobility_v1":
-            context["current_location"] = options["current_location"]
-            context["new_location"] = options["new_location"]
+            context["city"] = options["city"]
+            context["current_site"] = options["current_site"]
         elif options["expected_return_date"]:
             context["expected_return_date"] = options["expected_return_date"]
 
