@@ -20,6 +20,7 @@ INSTALLED_APPS = [
     "django.contrib.messages",
     "django.contrib.staticfiles",
     "persistence_django",
+    "knowledge_pgvector",
     "chat",
 ]
 
@@ -89,9 +90,38 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 # the test suite (tests/support/fake_llm.py), never behind this setting.
 LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "openrouter")
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
-OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "anthropic/claude-haiku-4.5")
+# The two calls in a turn have different requirements, so each runs on its own
+# model. The reply is streamed into a live conversation — latency-critical,
+# low-stakes — so it defaults to a fast model. Extraction (and the final
+# synthesis) is off the critical path and is where a mistake corrupts the
+# record, so it defaults to a stronger one. An explicitly-set OPENROUTER_MODEL
+# applies to both, for a single-model deployment; the per-call variables win
+# over everything.
+_OPENROUTER_BASE_MODEL = os.environ.get("OPENROUTER_MODEL")
+OPENROUTER_REPLY_MODEL = (
+    os.environ.get("OPENROUTER_REPLY_MODEL")
+    or _OPENROUTER_BASE_MODEL
+    or "anthropic/claude-haiku-4.5"
+)
+OPENROUTER_EXTRACTION_MODEL = (
+    os.environ.get("OPENROUTER_EXTRACTION_MODEL")
+    or _OPENROUTER_BASE_MODEL
+    or "anthropic/claude-sonnet-5"
+)
 # Lower this for the voice path — the call sits inside a live session.
 LLM_TIMEOUT_SECONDS = float(os.environ.get("LLM_TIMEOUT_SECONDS", "30"))
+
+# Knowledge base (RAG). Entirely optional: with an unseeded table retrieval
+# returns nothing and the agent answers exactly as it did before. Seed it with
+# `manage.py seed_policy_kb`.
+EMBEDDING_MODEL = os.environ.get("EMBEDDING_MODEL", "openai/text-embedding-3-small")
+# Cosine similarity a passage must clear to reach the prompt. Measured, not
+# guessed: against the seeded corpus, off-topic questions ("what shift?", "can
+# we switch to Spanish?") peak at 0.27 while on-topic ones run 0.29–0.63, so
+# 0.30 sits in the gap with a little room above the noise. The prompt is the
+# second filter — it tells the model to decline rather than stretch a weak
+# extract — which is why a slightly permissive floor beats a strict one.
+KNOWLEDGE_MIN_SCORE = float(os.environ.get("KNOWLEDGE_MIN_SCORE", "0.30"))
 
 # Voice (pipecat). Only needed to run voice/bot.py — the text path needs none
 # of these, and no Django view reads them.

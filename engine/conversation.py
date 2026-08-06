@@ -3,6 +3,7 @@ from __future__ import annotations
 from uuid import UUID
 
 from engine.finalize import FinalizationEngine
+from engine.knowledge import KnowledgeBase
 from engine.llm import LLMProvider
 from engine.persistence import PersistenceStore
 from engine.registry import WorkflowRegistry
@@ -17,8 +18,7 @@ class ConversationRunner:
 
     Both UI adapters (text chat, voice) drive conversations through this, so
     the ordering below exists exactly once rather than once per transport —
-    which is what actually makes "two adapters, one engine" true. Previously
-    each view re-implemented it, and they had already drifted.
+    which is what actually makes "two adapters, one engine" true.
 
     Ordering matters and is deliberate:
       * finalization runs *before* save_turn, so its events land in the same
@@ -34,11 +34,14 @@ class ConversationRunner:
         llm: LLMProvider,
         workflows: WorkflowRegistry | None = None,
         max_attempts_per_slot: int = 3,
+        knowledge: KnowledgeBase | None = None,
     ) -> None:
         self._store = store
         self._llm = llm
         self._workflows = workflows or default_registry
-        self._engine = TurnEngine(llm=llm, max_attempts_per_slot=max_attempts_per_slot)
+        self._engine = TurnEngine(
+            llm=llm, max_attempts_per_slot=max_attempts_per_slot, knowledge=knowledge
+        )
         self._finalizer = FinalizationEngine(llm=llm)
 
     async def advance(

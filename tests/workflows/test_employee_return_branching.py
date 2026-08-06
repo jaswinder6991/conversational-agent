@@ -97,10 +97,13 @@ async def test_delayed_return_is_a_re_fill_not_a_new_slot(workflow, initial_stat
                     _answer("accommodation_needed", False),
                     _unresolved("manager_callback_requested"),
                 ]),
-            TurnScript(agent_message="Understood, noted the new date. Thanks David!", extractions=[
+            TurnScript(agent_message="Understood, noted the new date. Anything behind the delay?", extractions=[
                     _answer("return_date", REVISED_RETURN),
                     _answer("shift_preference", "morning"),
                     _answer("manager_callback_requested", False),
+                ]),
+            TurnScript(agent_message="Thanks for letting me know — that's everything, David!", extractions=[
+                    _answer("return_delay_reason", "physio signed me off for two more weeks"),
                 ]),
         ]
     )
@@ -109,22 +112,33 @@ async def test_delayed_return_is_a_re_fill_not_a_new_slot(workflow, initial_stat
     outcome1 = await engine.handle_turn(initial_state, workflow, TRANSCRIPT_SEED + [msg("user", "not sure yet")])
     assert outcome1.is_complete is False
     assert outcome1.new_state.slots["return_date"].value == date.fromisoformat(SCHEDULED_RETURN)
+    # On schedule so far — no reason to ask why.
+    assert outcome1.new_state.slots["return_delay_reason"].status == SlotStatus.NOT_APPLICABLE
 
     outcome2 = await engine.handle_turn(
         outcome1.new_state, workflow, TRANSCRIPT_SEED + [msg("user", "actually it's pushed back a fortnight, no callback needed")]
     )
-    assert outcome2.is_complete is True
     assert outcome2.new_state.slots["return_date"].value == date.fromisoformat(REVISED_RETURN)
+    # The revision moved the date past the expected one, so the delay-reason
+    # branch opens and the conversation stays open to ask it.
+    assert outcome2.is_complete is False
+    assert outcome2.new_state.slots["return_delay_reason"].status == SlotStatus.OPEN
+
+    outcome3 = await engine.handle_turn(
+        outcome2.new_state, workflow, TRANSCRIPT_SEED + [msg("user", "physio signed me off for two more weeks")]
+    )
+    assert outcome3.is_complete is True
 
     return_date_fills = [
-        e for e in outcome1.events + outcome2.events
+        e for e in outcome1.events + outcome2.events + outcome3.events
         if e.event_type == EventType.SLOT_FILLED and e.slot_name == "return_date"
     ]
     assert len(return_date_fills) == 2
 
-    output = (await make_finalizer(fake).finalize(outcome2.new_state, workflow, TRANSCRIPT_SEED)).output
+    output = (await make_finalizer(fake).finalize(outcome3.new_state, workflow, TRANSCRIPT_SEED)).output
     assert output["return_status"] == "delayed"
     assert output["return_date"] == REVISED_RETURN
+    assert output["return_delay_reason"] == "physio signed me off for two more weeks"
 
 
 # 3. Not medically cleared --------------------------------------------------------

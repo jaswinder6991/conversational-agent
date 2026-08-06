@@ -8,21 +8,16 @@ from pydantic import BaseModel, Field
 class SlotExtraction(BaseModel):
     """One slot's worth of information the LLM believes it extracted this turn.
 
-    `value` is a concrete union rather than `Any` on purpose. `Any` renders in
-    the tool JSON schema as an unconstrained `{}` with `default: null`, which
-    tells the model nothing about what to put there — in practice it then
-    returns `resolution="answered"` with no value at all, which the engine can
-    only treat as unresolved. The result was a clear "yes, I have clearance"
-    silently becoming NEEDS_CLARIFICATION and eventually DEFERRED.
+    `value` is a concrete union rather than `Any` on purpose: `Any` renders in
+    the tool JSON schema as an unconstrained `{}`, which tells the model
+    nothing about what to put there, and an extraction that arrives
+    `resolution="answered"` with no value can only be treated as unresolved.
+    Scalars only — slot values are single answers; anything structured belongs
+    in its own slot.
 
-    Scalars only: slot values are single answers, and every workflow validator
-    (`_to_bool`, `_to_date`, `_non_empty_str`) accepts a scalar. Anything
-    structured belongs in its own slot.
-
-    `value` is also *required* (nullable, but not omittable). An optional field
-    with `default: null` is the easiest thing in the schema for a model to skip,
-    and smaller/faster models skipped it constantly; requiring it forces an
-    explicit null instead of a silent omission."""
+    `value` is also *required* (nullable, but not omittable): an optional field
+    with `default: null` is the easiest thing in a schema for a model to skip,
+    and requiring it forces an explicit null instead of a silent omission."""
 
     slot_name: str
     value: bool | float | str | None = Field(
@@ -44,9 +39,9 @@ class KnownSlot(BaseModel):
 
     These have to reach the model, otherwise `TurnEngine` is waiting for a
     report the model has no way to know it should send: the engine treats
-    FILLED/DEFERRED slots as revisable, but the turn prompt used to list only
-    the currently-open ones, so a user revising an earlier answer (a delayed
-    return date, say) was silently dropped."""
+    FILLED/DEFERRED slots as revisable, so the turn prompt must list them
+    too, or a user revising an earlier answer (a delayed return date, say)
+    would be silently dropped."""
 
     name: str
     description: str
@@ -76,20 +71,14 @@ class SlotExtractions(BaseModel):
             "the language has not changed, which is almost every turn."
         ),
     )
-    """Language belongs on the container, not in `slot_extractions`.
+    """Language belongs on the container, not in `slot_extractions`: it is a
+    property of the conversation, not an answer to a workflow question, and
+    making it a slot would subject it to the slot lifecycle (retries, deferral)
+    — meaningless for something nobody is asked.
 
-    It is a property of the *conversation*, not an answer to one of the
-    workflow's questions: no workflow asks it, every workflow has it, and it
-    would be wrong for it to show up in a workflow's structured output. Making
-    it a slot would also make it subject to the slot lifecycle — retried when
-    unresolved, deferred after too many attempts — which is meaningless for
-    something the user is not being asked.
-
-    Optional-and-omittable here, unlike `SlotExtraction.value`. A model
-    skipping an optional field is the failure mode that argument warns about,
-    but here skipping it *is* the correct answer for almost every turn: it
-    means "unchanged", and the cost of a miss is one turn in the previous
-    language rather than a dropped answer."""
+    Optional-and-omittable here, unlike `SlotExtraction.value`: skipping it
+    *is* the correct answer on almost every turn, and the cost of a miss is
+    one turn in the previous language rather than a dropped answer."""
 
 
 class FinalSynthesis(BaseModel):

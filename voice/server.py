@@ -1,100 +1,82 @@
-"""WebRTC signalling for the app's own voice UI.
+"""WebRTC signalling for the app's own voice UI: one async Django view.
 
-This is what lets voice be part of the application rather than a separate
-process you have to be told to start. The browser posts an SDP offer here with
-the conversation it wants to join; this answers it and runs the call.
+The browser posts an SDP offer here with the conversation it wants to join;
+this answers it and runs the call as a task on the server's event loop. The
+conversation is created over HTTP *before* the call starts (see
+`chat.views.new_conversation`), so the transcript panel can already be showing
+the greeting while the microphone permission prompt is still up.
 
-It is deliberately thin. `SmallWebRTCRequestHandler` is pipecat's own — the
-same class its development runner uses — so nothing about peer connections,
-ICE or SDP is reimplemented here. What this adds is the one thing the runner
-cannot know: *which conversation* the call belongs to, taken from
-`request_data` rather than from a command-line argument.
+pipecat's WebRTC machinery is used directly (`SmallWebRTCConnection`); nothing
+about peer connections, ICE or SDP is reimplemented here. The voice UI sends
+one complete offer per call and never renegotiates, so no per-connection
+bookkeeping is needed either.
+
+pipecat is imported lazily, inside the view: the text path and every
+`manage.py` command import this module via the URLconf, and none of them
+should pay for (or require) the media stack.
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException
-from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
-from pipecat.transports.smallwebrtc.request_handler import (
-    SmallWebRTCRequest,
-    SmallWebRTCRequestHandler,
-)
-from pydantic import BaseModel
-
-from voice.session import run_call
+from django.http import HttpRequest, HttpResponseNotAllowed, JsonResponse
+from django.views.decorators.csrf import csrf_exempt
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
 
-# One handler for the process: it owns the map of live peer connections, so a
-# renegotiation for an existing `pc_id` has to reach the same instance.
-_handler = SmallWebRTCRequestHandler()
+# CSRF-exempt: the endpoint carries no cookies and mutates nothing — it starts
+# a media session for a conversation id the caller already has to know.
+@csrf_exempt
+async def offer(request: HttpRequest):
+    if request.method != "POST":
+        return HttpResponseNotAllowed(["POST"])
 
-
-class OfferRequest(BaseModel):
-    """The browser's offer.
-
-    `conversation_id` is the whole reason this endpoint exists instead of
-    pipecat's. The conversation is created over HTTP *before* the call starts,
-    so the transcript panel can be showing the greeting while the microphone
-    permission prompt is still up, and so conversation creation stays in one
-    place (`chat.views.new_conversation`) rather than being duplicated here.
-    """
-
-    sdp: str
-    type: str
-    pc_id: str | None = None
-    restart_pc: bool = False
-    conversation_id: str
-
-
-@router.post("/api/offer")
-async def offer(request: OfferRequest, background_tasks: BackgroundTasks):
     try:
-        conversation_id = UUID(request.conversation_id)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="conversation_id is not a UUID")
+        payload = json.loads(request.body)
+        sdp = payload["sdp"]
+        sdp_type = payload["type"]
+        conversation_id = UUID(str(payload["conversation_id"]))
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+        return JsonResponse(
+            {"detail": "expected JSON with sdp, type and a UUID conversation_id"},
+            status=400,
+        )
 
-    if not await _conversation_exists(conversation_id):
-        raise HTTPException(status_code=404, detail="no such conversation")
+    from persistence_django.models import Conversation
 
-    async def start(connection: SmallWebRTCConnection) -> None:
-        # Backgrounded: this returns as soon as the call is *scheduled*, so the
-        # SDP answer reaches the browser immediately. Awaiting `run_call` here
-        # would hold the HTTP response open for the length of the call, and the
-        # browser would never get the answer needed to connect in the first
-        # place.
-        background_tasks.add_task(_run_and_log, connection, conversation_id)
+    if not await Conversation.objects.filter(id=conversation_id).aexists():
+        return JsonResponse({"detail": "no such conversation"}, status=404)
 
-    answer = await _handler.handle_web_request(
-        request=SmallWebRTCRequest(
-            sdp=request.sdp,
-            type=request.type,
-            pc_id=request.pc_id,
-            restart_pc=request.restart_pc,
-        ),
-        webrtc_connection_callback=start,
-    )
-    return answer
+    from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
+
+    connection = SmallWebRTCConnection()
+    await connection.initialize(sdp=sdp, type=sdp_type)
+
+    # The call outlives this request: it runs on the server's event loop until
+    # the caller hangs up. This is why voice needs an ASGI server — under
+    # `runserver`, each request gets a throwaway event loop and the task would
+    # die with it.
+    task = asyncio.create_task(_run_and_log(connection, conversation_id))
+    _calls.add(task)
+    task.add_done_callback(_calls.discard)
+
+    return JsonResponse(connection.get_answer())
 
 
-async def _run_and_log(connection: SmallWebRTCConnection, conversation_id: UUID) -> None:
+_calls: set[asyncio.Task] = set()
+"""Keeps in-flight call tasks referenced — the event loop holds tasks weakly."""
+
+
+async def _run_and_log(connection, conversation_id: UUID) -> None:
     """A call that raises must not take the web server down with it."""
+    from voice.session import run_call
+
     try:
         await run_call(connection, conversation_id)
     except Exception:
         logger.exception("voice call for conversation %s ended badly", conversation_id)
-
-
-async def _conversation_exists(conversation_id: UUID) -> bool:
-    from asgiref.sync import sync_to_async
-
-    from persistence_django.models import Conversation
-
-    return await sync_to_async(
-        Conversation.objects.filter(id=conversation_id).exists, thread_sensitive=True
-    )()

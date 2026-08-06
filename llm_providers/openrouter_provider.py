@@ -9,6 +9,7 @@ from openai import AsyncOpenAI
 from pydantic import ValidationError
 
 from engine.exceptions import LLMFailure
+from engine.knowledge import Passage
 from engine.schema import FinalSynthesis, KnownSlot, SlotExtraction, SlotExtractions
 from engine.state import ConversationState, Message
 from engine.workflow import DEFAULT_LANGUAGE, SlotDefinition, WorkflowDefinition
@@ -20,7 +21,9 @@ from llm_providers.prompts import (
 )
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-DEFAULT_MODEL = "deepseek/deepseek-v4-flash"
+# Kept in sync with config/settings.py, which is where the real defaults live —
+# everything in the app reaches this class through llm_providers.factory.
+DEFAULT_MODEL = "anthropic/claude-haiku-4.5"
 
 # The SDK default is 600s with 2 silent retries. Survivable for text chat;
 # catastrophic on the voice path, where this call sits inside a live session
@@ -49,9 +52,14 @@ _FINAL_TOOL = {
 
 
 class OpenRouterLLMProvider:
-    """LLMProvider backed by OpenRouter's OpenAI-compatible API. The model id
-    is configuration (OPENROUTER_MODEL env var), not code — swapping models is
-    a config change, not a code change (constitution: LLM provider abstraction).
+    """LLMProvider backed by OpenRouter's OpenAI-compatible API. Model ids are
+    configuration, not code — and there are two of them, because the two calls
+    in a turn have different requirements. The streamed reply is on the
+    latency-critical path (a caller is waiting to hear something) and is
+    low-stakes; extraction is off the critical path and is where a mistake
+    corrupts the record. So the reply can run on a fast cheap model while
+    extraction (and the once-per-conversation final synthesis) runs on a
+    stronger one.
 
     Every vendor/SDK exception is deliberately caught broadly and re-raised as
     LLMFailure: the engine must never see an openai.* exception type, a
@@ -61,11 +69,15 @@ class OpenRouterLLMProvider:
         self,
         api_key: str | None = None,
         model: str | None = None,
+        reply_model: str | None = None,
+        extraction_model: str | None = None,
         client: AsyncOpenAI | None = None,
         timeout: float | None = None,
         max_retries: int | None = None,
     ) -> None:
-        self._model = model or os.environ.get("OPENROUTER_MODEL", DEFAULT_MODEL)
+        base = model or os.environ.get("OPENROUTER_MODEL", DEFAULT_MODEL)
+        self._reply_model = reply_model or base
+        self._extraction_model = extraction_model or base
         self._client = client or AsyncOpenAI(
             base_url=OPENROUTER_BASE_URL,
             api_key=api_key or os.environ.get("OPENROUTER_API_KEY", ""),
@@ -81,12 +93,14 @@ class OpenRouterLLMProvider:
         known_slots: list[KnownSlot],
         clarifications: dict[str, str] | None = None,
         pending_confirmation: dict[str, str] | None = None,
+        briefing: dict[str, str] | None = None,
+        passages: list[Passage] | None = None,
         workflow: WorkflowDefinition,
         language: str = DEFAULT_LANGUAGE,
     ) -> AsyncIterator[str]:
-        """No tool_choice here on purpose. Forcing a tool call suppresses
-        natural text, which is what made the old single-call design unable to
-        say anything until the whole structured payload had been generated."""
+        """No tool_choice here on purpose: forcing a tool call suppresses
+        natural text, and nothing could be spoken until the whole structured
+        payload had been generated."""
         messages = messages_to_openai(
             transcript,
             build_reply_system_prompt(
@@ -96,11 +110,13 @@ class OpenRouterLLMProvider:
                 language=language,
                 clarifications=clarifications,
                 pending_confirmation=pending_confirmation,
+                briefing=briefing,
+                passages=passages,
             ),
         )
         try:
             stream = await self._client.chat.completions.create(
-                model=self._model, messages=messages, stream=True
+                model=self._reply_model, messages=messages, stream=True
             )
             async for chunk in stream:
                 if not chunk.choices:
@@ -119,6 +135,7 @@ class OpenRouterLLMProvider:
         known_slots: list[KnownSlot],
         clarifications: dict[str, str] | None = None,
         pending_confirmation: dict[str, str] | None = None,
+        briefing: dict[str, str] | None = None,
         workflow: WorkflowDefinition,
         language: str = DEFAULT_LANGUAGE,
     ) -> SlotExtractions:
@@ -134,6 +151,7 @@ class OpenRouterLLMProvider:
                 language=language,
                 clarifications=clarifications,
                 pending_confirmation=pending_confirmation,
+                briefing=briefing,
             ),
         )
         arguments = await self._call_tool(messages, _EXTRACTION_TOOL, "submit_slot_extractions")
@@ -159,7 +177,7 @@ class OpenRouterLLMProvider:
     async def _call_tool(self, messages: list[dict], tool: dict, tool_name: str) -> dict:
         try:
             response = await self._client.chat.completions.create(
-                model=self._model,
+                model=self._extraction_model,
                 messages=messages,
                 tools=[tool],
                 tool_choice={"type": "function", "function": {"name": tool_name}},

@@ -15,6 +15,15 @@ EMPLOYEE_RETURN_WORKFLOW = WorkflowDefinition(
         "seem unsure, refuse, or change the subject, don't push; note it and move on gently."
     ),
     slots=EMPLOYEE_RETURN_SLOTS,
+    # Seeded at conversation start — HR already knows this before dialling.
+    # Without these labels none of it reaches the model, and an employee asking
+    # "what date have you got for me?" is told the agent doesn't know.
+    context_labels={
+        "employee_name": "The employee you are speaking to",
+        "expected_return_date": (
+            "The return date currently on file (they may confirm or revise it)"
+        ),
+    },
     opening_messages={
         "en": (
             "Hi {employee_name}, this is an automated check-in ahead of your return to work. "

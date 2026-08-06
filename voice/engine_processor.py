@@ -45,11 +45,10 @@ class ConversationEngineProcessor(FrameProcessor):
     **Turn boundaries are VAD-driven, not transcription-driven.** Deepgram
     finalises a transcript every time its endpointing threshold is met, so one
     spoken sentence containing a natural pause ("I'll be back on… the 15th")
-    arrives as two or three `TranscriptionFrame`s. Treating each as a turn
-    produced several queued turns for one utterance, and the agent would answer
-    a stale fragment seconds later, on top of whatever the user was saying by
-    then. Instead transcripts accumulate and a turn runs when VAD says the user
-    actually stopped."""
+    arrives as two or three `TranscriptionFrame`s. Transcripts therefore
+    accumulate, and a turn runs only when VAD says the user actually stopped —
+    a turn per frame would answer stale fragments over whatever the user is
+    saying by then."""
 
     def __init__(
         self,
@@ -66,11 +65,10 @@ class ConversationEngineProcessor(FrameProcessor):
         # (VAD reacts to silence, STT still has audio in flight) or after it.
         # This flag makes the turn fire on whichever lands second.
         self._awaiting_transcript = False
-        # Safety net. This processor waits for an end-of-turn signal it does not
-        # generate itself, so a pipeline missing the stage that produces one
-        # leaves it waiting forever — the bot transcribes and never replies,
-        # silently. That happened. Rather than trusting the pipeline to be
-        # assembled correctly, a buffered transcript that goes this long with no
+        # Safety net. This processor waits for an end-of-turn signal it does
+        # not generate itself, so a pipeline missing the stage that produces
+        # one leaves it waiting forever — the bot transcribes and never
+        # replies, silently. A buffered transcript that goes this long with no
         # end-of-turn signal is treated as the end of the turn.
         self._fallback_seconds = fallback_seconds
         self._fallback: asyncio.Task | None = None
@@ -146,13 +144,10 @@ class ConversationEngineProcessor(FrameProcessor):
           the intent. Drop what the cancelled turn was holding.
 
         - The agent had said nothing yet. Then this is not an interruption at
-          all: VAD called the end of a turn after 0.8s of silence and the user
-          was simply pausing mid-sentence — which people do constantly on an
-          open question like "what accommodations would help?". Their earlier
-          words go back to the front of the buffer, so the turn that eventually
-          runs sees the whole sentence instead of its tail. Dropping them meant
-          the agent answered "be really helpful if that can be considered",
-          having never heard "It would"."""
+          all: VAD called the end of a turn on a mid-sentence pause — which
+          people do constantly on an open question. Their earlier words go
+          back to the front of the buffer, so the turn that eventually runs
+          sees the whole sentence instead of its tail."""
         self._awaiting_transcript = False
         self._cancel_fallback()
         if self._turn is None or self._turn.done():
@@ -179,11 +174,10 @@ class ConversationEngineProcessor(FrameProcessor):
 
         Deepgram's `utterance_end_ms` is longer than the VAD stop threshold, so
         a final transcript regularly arrives *after* the turn it belongs to has
-        already run. Arming the timer on that trailing final meant the bot
-        replied a second time, seconds later, to a fragment of an utterance it
-        had already answered — which on a live call sounds like the bot talking
-        to itself. The net exists to catch a pipeline assembled without a turn
-        processor, and one UserStoppedSpeakingFrame rules that out for good."""
+        already run — arming the timer on that trailing final makes the bot
+        answer the same utterance twice. The net exists to catch a pipeline
+        assembled without a turn processor, and one UserStoppedSpeakingFrame
+        rules that out for good."""
         if self._end_of_turn_signal_seen:
             return
         if self._fallback is not None:

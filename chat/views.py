@@ -13,6 +13,7 @@ from engine.persistence import ConcurrentModificationError
 from engine.registry import registry
 from engine.state import ConversationState, Message
 from engine.turn import TurnEngine
+from knowledge_pgvector.store import PgVectorKnowledgeBase
 from llm_providers.factory import get_llm_provider
 from persistence_django.models import Conversation
 from persistence_django.store import DjangoPersistenceStore
@@ -20,17 +21,11 @@ from workflows.internal_mobility.sites import CITY
 
 DEFAULT_WORKFLOW_NAME = "employee_return_v1"
 
-# pipecat's development runner owns this port; the landing page links to it so
-# a reviewer doesn't have to be told the number separately.
-VOICE_URL = "http://localhost:7860"
-
 
 # Query params allowed into ConversationState.context, and nothing else.
-#
 # An allow-list rather than "copy request.GET": context values are formatted
 # into the opening message and therefore land in the transcript, so a
-# pass-through would make this a URL-controlled prompt-injection surface on the
-# one endpoint a reviewer clicks. Adding a workflow means adding its keys here.
+# pass-through would be a URL-controlled prompt-injection surface.
 SEED_CONTEXT_PARAMS = (
     "language",
     # employee_return
@@ -41,20 +36,10 @@ SEED_CONTEXT_PARAMS = (
 )
 
 
-# The demo employee, fixed. Every conversation started from the landing page is
-# about the same person with the same dates, so a reviewer comparing a chat run
-# against a voice run, or English against Spanish, is comparing the agent's
-# behaviour rather than two different scenarios. The URL parameters still
-# override all of it (see `new_conversation`) — this is just the default.
-#
-# It is also a fourth place encoding per-workflow knowledge of what belongs in
-# `context`, alongside SEED_CONTEXT_PARAMS above, `seed_demo_conversation` and
-# `voice/bot.py`. That is a real rough edge, caused by `context` being an
-# untyped dict that nothing can introspect; a `context_model` on
-# WorkflowDefinition would collapse all four. See the README's improvements.
-# internal_mobility genuinely cannot do without its two: its opening message
-# interpolates them, so a link that omits them raises KeyError before the
-# conversation exists.
+# The demo employee, fixed, so a reviewer comparing chat against voice or
+# English against Spanish is comparing the agent's behaviour, not two different
+# scenarios. URL parameters override all of it. internal_mobility's two keys
+# are required: its opening message interpolates them.
 DEMO_EMPLOYEE = "David"
 DEMO_SEEDS = {
     "employee_return_v1": {"expected_return_date": "2026-09-01"},
@@ -62,6 +47,47 @@ DEMO_SEEDS = {
 }
 
 LANGUAGE_NAMES = {"en": "English", "es": "Español"}
+
+SLOT_STATUS_LABELS = {
+    "open": "open",
+    "filled": "filled",
+    "needs_clarification": "needs clarification",
+    "deferred": "deferred",
+    "refused": "refused",
+    "not_applicable": "n/a",
+}
+
+
+def _slot_states(row: Conversation) -> list[dict]:
+    """The slot panel both conversation pages render: every slot with its
+    status, value and any pending clarification, in workflow declaration order
+    (the `slots` JSONB dict does not preserve order — same rule as the engine).
+    """
+    workflow = registry.get(row.workflow_name)
+    stored = row.slots or {}
+    panel = []
+    for slot_def in workflow.slots:
+        slot = stored.get(slot_def.name) or {}
+        status = slot.get("status", "open")
+        value = slot.get("value")
+        if value is True:
+            display = "yes"
+        elif value is False:
+            display = "no"
+        elif value is None:
+            display = ""
+        else:
+            display = str(value)
+        panel.append(
+            {
+                "name": slot_def.name,
+                "status": status,
+                "status_label": SLOT_STATUS_LABELS.get(status, status),
+                "value": display,
+                "last_error": slot.get("last_error") or "",
+            }
+        )
+    return panel
 
 
 def _workflow_cards() -> list[dict]:
@@ -157,16 +183,10 @@ def new_conversation(request):
 
 
 def transcript_json(request, conversation_id):
-    """The voice UI's window into the conversation.
-
-    It polls this rather than reading anything out of the audio pipeline, and
-    that is the point: every turn is already persisted by `ConversationRunner`
-    before the agent finishes speaking it, so the database is a complete and
-    current view of the call. A transcript panel fed from Postgres is the same
-    panel for chat and for voice, needs no RTVI plumbing, and demonstrates the
-    property the whole architecture rests on — voice and text are one
-    conversation, not two that resemble each other.
-    """
+    """The voice UI's window into the conversation. It polls this rather than
+    reading the audio pipeline: every turn is persisted before the agent
+    finishes speaking it, so Postgres is a complete and current view of a live
+    call — and the same view of a chat session."""
     row = get_object_or_404(Conversation, id=conversation_id)
     store = DjangoPersistenceStore()
     return JsonResponse(
@@ -178,6 +198,7 @@ def transcript_json(request, conversation_id):
                 {"role": message.role, "content": message.content}
                 for message in async_to_sync(store.load_transcript)(row.id)
             ],
+            "slots": _slot_states(row),
             "structured_output": row.structured_output or None,
         }
     )
@@ -185,8 +206,7 @@ def transcript_json(request, conversation_id):
 
 def voice_call(request, conversation_id):
     """The voice UI. Serves the page; the call itself is WebRTC to
-    `/api/offer`, which is FastAPI and lives outside Django (`voice/server.py`),
-    because pipecat's WebRTC pieces are built on it."""
+    `/api/offer` (`voice/server.py`)."""
     row = get_object_or_404(Conversation, id=conversation_id)
     return render(
         request,
@@ -206,6 +226,7 @@ def _render_context(store: DjangoPersistenceStore, row: Conversation) -> dict:
     return {
         "conversation": row,
         "transcript": async_to_sync(store.load_transcript)(row.id),
+        "slot_panel": _slot_states(row),
         "form": TurnForm(initial={"turn_index": row.turn_index}),
         "structured_output_json": (
             json.dumps(row.structured_output, indent=2) if row.structured_output else None
@@ -217,17 +238,14 @@ def conversation_detail(request, conversation_id):
     """GET renders the conversation; POST advances it by one turn.
 
     Two response shapes, one code path. HTMX posts the same form to the same
-    URL and gets back just the conversation fragment, which it swaps in place —
-    no reload, and the composer keeps focus. Without the `HX-Request` header
-    (JavaScript off, or curl) the view falls back to POST -> redirect -> GET
-    and the page still works. That is progressive enhancement rather than a
-    JS-only path: the fragment is the same template the full page includes, so
-    the two cannot drift.
+    URL and gets back just the conversation fragment, which it swaps in place.
+    Without the `HX-Request` header (JavaScript off, or curl) the view falls
+    back to POST -> redirect -> GET and the page still works — and the
+    fragment is the same template the full page includes, so the two render
+    paths cannot drift.
 
     The engine and store are async (they have to be, for the voice pipeline);
-    these views stay sync and bridge with async_to_sync. The Django ORM calls
-    underneath are pushed back onto a worker thread by the store itself, so
-    they never run inside the event loop."""
+    these views stay sync and bridge with async_to_sync."""
     store = DjangoPersistenceStore()
     row = get_object_or_404(Conversation, id=conversation_id)
 
@@ -235,7 +253,11 @@ def conversation_detail(request, conversation_id):
         form = TurnForm(request.POST)
         submitted_turn_matches = form.is_valid() and form.cleaned_data["turn_index"] == row.turn_index
         if not row.is_complete and submitted_turn_matches:
-            runner = ConversationRunner(store=store, llm=get_llm_provider())
+            runner = ConversationRunner(
+                store=store,
+                llm=get_llm_provider(),
+                knowledge=PgVectorKnowledgeBase(),
+            )
             try:
                 async_to_sync(runner.advance)(conversation_id, form.cleaned_data["message"])
             except ConcurrentModificationError:

@@ -25,15 +25,9 @@ class SlotState(BaseModel):
 
     last_error: str | None = None
     """Why the most recent attempt at this slot didn't land, in words that can
-    be said out loud.
-
-    This is not diagnostics. It is fed back into the next turn's prompt (see
-    `prompts._open_slots_block`), so the agent can explain the problem rather
-    than re-asking the same question in the same words until the slot is
-    `DEFERRED`.
-
-    Cleared when the slot fills, so a value that eventually landed leaves no
-    stale complaint behind for the model to apologise about."""
+    be said out loud — it is fed into the next turn's prompt (see
+    `prompts._open_slots_block`) so the agent explains the problem instead of
+    re-asking the same question verbatim. Cleared when the slot fills."""
 
     confirmed: bool = True
     """Whether the agent has read this value back and been told it is right.
@@ -41,19 +35,12 @@ class SlotState(BaseModel):
     Only meaningful on a slot with `SlotDefinition.readback`; every other slot
     stays trivially confirmed. Filling a readback slot with a new value clears
     it, and a conversation with an unconfirmed value is not finished no matter
-    how few slots are open.
-
-    Without a flag the readback is a prompt instruction with nothing behind it,
-    and the model performs it whenever it likes — including on the turn that
-    fills the last slot, which is also the turn the conversation ends. The
-    agent asks "is that correct?" and hangs up. Since the slot that reads back
-    is usually the last one asked, that is the likely path rather than a rare
-    one.
+    how few slots are open — without a state flag behind it, the readback is
+    just a prompt instruction, and the model can perform it on the same turn
+    the conversation ends ("is that correct?", hang up).
 
     It lives here rather than on `ConversationState` because `SlotState` is
-    serialised into the `slots` JSONB column and so round-trips for free; a
-    field on the conversation would need a column and a migration to survive
-    the next request."""
+    serialised into the `slots` JSONB column and so round-trips for free."""
 
 
 class Message(BaseModel):

@@ -10,6 +10,8 @@ staticfiles/
 .playwright-mcp/
 .claude/
 
-# Working notes, kept locally and not part of the submission.
+# Working notes and brief, kept locally and not part of the submission.
 docs/
 problem.md
+prd.md
+TECHNICAL_CONSTITUTION.md

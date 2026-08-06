@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 
+from engine.knowledge import Passage
 from engine.schema import KnownSlot
 from engine.state import Message
 from engine.workflow import SlotDefinition, WorkflowDefinition
@@ -17,10 +18,8 @@ def _open_slots_block(
 
     A slot whose value fails validation goes to NEEDS_CLARIFICATION, which is
     still open, so without the second half it would render identically to a
-    slot nobody has asked about yet. The model would ask the same question in
-    the same words, get the same answer, and the slot would be DEFERRED after
-    three rounds of a loop it cannot win. Validation that cannot explain itself
-    always loses."""
+    slot nobody has asked about yet — and the model would re-ask the same
+    question in the same words until the slot is DEFERRED."""
     clarifications = clarifications or {}
     lines = []
     for slot in open_slots:
@@ -48,9 +47,11 @@ def _readback_block(
     if pending:
         return "\n\n" + " ".join(
             f"You have recorded {name} as {value!r} and have not confirmed it yet. "
-            "Read it back to the user now, the way a person reads a number aloud — "
-            "in small groups, not as one run of digits — and ask them to confirm it. "
-            "Do nothing else this turn."
+            "If their latest message already confirms it, acknowledge briefly and "
+            "move on to whatever is still outstanding. Otherwise read it back to "
+            "them now, the way a person reads a number aloud — in small groups, "
+            "not as one run of digits — ask them to confirm it, and do nothing "
+            "else this turn."
             for name, value in pending.items()
         )
 
@@ -63,6 +64,45 @@ def _readback_block(
         + ", repeat it back to them once and ask them to confirm it before you move "
         "on. Say it in the way a person would read it aloud, in groups, not as one "
         "run of digits."
+    )
+
+
+def _briefing_block(briefing: dict[str, str] | None) -> str:
+    """What the organisation already knew before the conversation started.
+
+    Distinct from the known-slots block, which is what the *employee* has said
+    so far. This is what was on file before they picked up, and the agent has
+    to be able to say it out loud — "what date have you got for me?" is a
+    question about seed context, and without this the agent answers that it
+    doesn't know something it was handed at conversation start."""
+    if not briefing:
+        return ""
+    lines = "\n".join(f"- {label}: {value}" for label, value in briefing.items())
+    return (
+        "\n\nWhat we already have on file (you may tell the employee any of this "
+        "if they ask; it is what our records say, not something they have "
+        f"confirmed today):\n{lines}"
+    )
+
+
+def _passages_block(passages: list[Passage] | None) -> str:
+    """Knowledge-base extracts, and strict rules about using them.
+
+    Three instructions, each earning its place. *Only* these extracts, because
+    the failure this exists to prevent is a fluent guess about somebody's sick
+    leave. *Say where it came from*, because a policy claim a caller cannot
+    trace is worth little. And *return to the question*, because a good
+    grounded answer that abandons the check-in has traded one failure for
+    another — the employee has to be brought back to what was being asked."""
+    if not passages:
+        return ""
+    extracts = "\n\n".join(f"[{p.source}]\n{p.content}" for p in passages)
+    return (
+        "\n\nThe employee may be asking about policy. If they are, answer using "
+        "ONLY the extracts below and mention which document it came from. If "
+        "they do not cover it, say you'll have someone follow up rather than "
+        "guessing. Keep it to a sentence or two, then return to what you were "
+        f"asking about — do not read the policy at them.\n\n{extracts}"
     )
 
 
@@ -79,15 +119,10 @@ def _known_slots_block(known_slots: list[KnownSlot]) -> str:
 
 
 def _today_block(today: date | None) -> str:
-    """Ground relative dates.
-
-    Without this the model has no idea what day it is and anchors on its
-    training data: "the 1st of September", said in August 2026, came back as
-    `2025-09-01` — a date in the past, which then made `return_status`
-    nonsense. Models cannot know the current date, so it has to be told.
-
-    Both halves of a turn get it: the extraction call resolves the date, and
-    the reply call speaks it back and reasons about whether it is soon."""
+    """Ground relative dates. A model cannot know what day it is and anchors
+    on its training data instead, resolving "the 1st of September" to a year
+    already gone. Both halves of a turn get this: extraction resolves the
+    date, the reply speaks it back and reasons about whether it is soon."""
     today = today or date.today()
     return (
         f"Today's date is {today.isoformat()}. Resolve every relative or partial "
@@ -127,28 +162,44 @@ def build_reply_system_prompt(
     language: str = "en",
     clarifications: dict[str, str] | None = None,
     pending_confirmation: dict[str, str] | None = None,
+    briefing: dict[str, str] | None = None,
+    passages: list[Passage] | None = None,
 ) -> str:
     """Prompt for the *spoken* half of a turn. Says nothing about tools or
     schemas — this call streams plain prose straight into TTS, and any mention
     of structured output just invites the model to narrate JSON."""
     known = _known_slots_block(known_slots or [])
     known_section = (
-        f"\n\nAlready on file — do not ask about these again:\n{known}" if known else ""
+        f"\n\nAlready confirmed with the employee — do not ask about these again:\n{known}"
+        if known
+        else ""
     )
     return (
         f"{workflow.objective}\n\n"
         f"{_speak_language_block(language)}\n\n"
         f"{_today_block(today)}\n\n"
-        "You still need to find out:\n"
+        "Recorded dates are ISO year-month-day: 2026-09-08 is September 8th, never "
+        "August 9th. When you say a date aloud, always name the month — never read "
+        "it as bare numbers. A numeric date from the user like 09/08 is ambiguous, "
+        "so read your interpretation back with the month named and let them correct "
+        "it. Do not state a date's weekday or how far away it is ('next Monday', "
+        "'the day after tomorrow') — say the date itself and move on.\n\n"
+        "You still need to find out (the conversation cannot end while any of "
+        "these remain):\n"
         f"{_open_slots_block(open_slots, clarifications)}"
         f"{known_section}"
+        f"{_briefing_block(briefing)}"
+        f"{_passages_block(passages)}"
         f"{_readback_block(open_slots, pending_confirmation)}\n\n"
         "Reply with your next spoken turn only — one or two short, warm, natural "
         "sentences. This is read aloud, so use no markdown, no bullet points, no "
         "lists and no headings. Ask about at most two of the outstanding items at "
         "once. If the user just corrected something, acknowledge the correction "
         "briefly. Do not summarise everything back to them unless the "
-        "conversation is finished."
+        "conversation is finished.\n\n"
+        "The conversation is not finished while anything above is still to find "
+        "out: do not say goodbye, wrap up, or thank them for confirming everything "
+        "— if the user starts wrapping up, ask about a remaining item instead."
     )
 
 
@@ -160,9 +211,14 @@ def build_extraction_system_prompt(
     language: str = "en",
     clarifications: dict[str, str] | None = None,
     pending_confirmation: dict[str, str] | None = None,
+    briefing: dict[str, str] | None = None,
 ) -> str:
     """Prompt for the *structured* half of a turn. Runs off the critical path
-    against the same transcript, and is the only call that emits a tool call."""
+    against the same transcript, and is the only call that emits a tool call.
+
+    It gets the briefing too, because an answer can be relative to it: "same
+    date as planned" or "no change" only resolve to a value if the model can
+    see what was on file."""
     known = _known_slots_block(known_slots or [])
     known_section = (
         "\n\nYou already have the following on file. Only include one of these if the "
@@ -171,6 +227,13 @@ def build_extraction_system_prompt(
         f"out entirely:\n{known}"
         if known
         else ""
+    )
+    confirmation_section = "".join(
+        f"\n\nThe agent has just read {name} back as {value!r} for confirmation. A bare "
+        "yes/no or 'that's right' in the latest message refers to that read-back — it "
+        "is not an answer to any other slot, and confirming an unchanged value needs "
+        "no extraction at all."
+        for name, value in (pending_confirmation or {}).items()
     )
     return (
         f"{workflow.objective}\n\n"
@@ -187,10 +250,18 @@ def build_extraction_system_prompt(
         "Still outstanding (the user may answer more than one at once, or answer "
         "something they weren't asked yet — only report what they actually said):\n"
         f"{_open_slots_block(open_slots, clarifications)}"
-        f"{known_section}\n\n"
-        "Call the submit_slot_extractions tool. For each slot you have new information "
-        "about, set resolution to 'answered' with a value, 'unresolved' if their answer "
-        "was ambiguous or missing, or 'refused' if they explicitly declined. Do not "
+        f"{known_section}"
+        f"{_briefing_block(briefing)}"
+        f"{confirmation_section}\n\n"
+        "Call the submit_slot_extractions tool. Report ONLY the slots the user's latest "
+        "message actually addressed — leaving a slot out is the normal case, not a "
+        "failure. Never report a slot the user simply hasn't been asked about yet: "
+        "'unresolved' means their latest message tried to answer it and could not be "
+        "pinned down, not that the answer is still missing. Never re-derive a value "
+        "from earlier messages — what is on file stays as it is unless the latest "
+        "message changes it. For each slot the latest message addressed, set resolution "
+        "to 'answered' with a value, 'unresolved' if it was ambiguous, or 'refused' if "
+        "they explicitly declined. Do not "
         "guess a value you don't have. Whenever resolution is 'answered' you MUST also "
         "set value — true/false for yes/no slots, an ISO YYYY-MM-DD string for dates. An "
         "'answered' extraction with a null value is thrown away. A direct yes/no answer "

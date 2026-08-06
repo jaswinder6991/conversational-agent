@@ -73,7 +73,7 @@ cat <<BANNER
 
 BANNER
 
-# uvicorn rather than `manage.py runserver`, because voice signalling is a
-# FastAPI route mounted alongside Django (see app.py) and runserver only knows
-# about the Django half.
-exec "$PYTHON" -m uvicorn app:application --host 0.0.0.0 --port "$PORT" --reload
+# uvicorn rather than `manage.py runserver`: a voice call is a long-lived task
+# on the server's event loop, and runserver gives each request a throwaway
+# loop (see config/asgi.py).
+exec "$PYTHON" -m uvicorn config.asgi:application --host 0.0.0.0 --port "$PORT" --reload

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import AsyncIterator, Protocol
 
+from engine.knowledge import Passage
 from engine.schema import FinalSynthesis, KnownSlot, SlotExtractions
 from engine.state import ConversationState, Message
 from engine.workflow import DEFAULT_LANGUAGE, SlotDefinition, WorkflowDefinition
@@ -36,6 +37,8 @@ class LLMProvider(Protocol):
         known_slots: list[KnownSlot],
         clarifications: dict[str, str] | None = None,
         pending_confirmation: dict[str, str] | None = None,
+        briefing: dict[str, str] | None = None,
+        passages: list[Passage] | None = None,
         workflow: WorkflowDefinition,
         language: str = DEFAULT_LANGUAGE,
     ) -> AsyncIterator[str]:
@@ -49,7 +52,14 @@ class LLMProvider(Protocol):
         `clarifications` maps an open slot to why its last answer was rejected.
         It is what turns a re-ask into an explanation. `pending_confirmation`
         maps a `readback` slot to a value the agent has recorded but not yet
-        confirmed out loud."""
+        confirmed out loud. `briefing` is what the organisation already knew
+        before the conversation started (see `WorkflowDefinition.briefing`), so
+        the agent can answer questions about it instead of denying it knows.
+
+        `passages` are knowledge-base extracts relevant to what the user just
+        asked (see KnowledgeBase). They reach only this call, never extraction:
+        the record is built from what the *employee* said, and a policy
+        document is not evidence about them."""
         ...
 
     async def extract_slots(
@@ -60,6 +70,7 @@ class LLMProvider(Protocol):
         known_slots: list[KnownSlot],
         clarifications: dict[str, str] | None = None,
         pending_confirmation: dict[str, str] | None = None,
+        briefing: dict[str, str] | None = None,
         workflow: WorkflowDefinition,
         language: str = DEFAULT_LANGUAGE,
     ) -> SlotExtractions:

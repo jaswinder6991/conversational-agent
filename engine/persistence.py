@@ -15,9 +15,8 @@ class ConcurrentModificationError(Exception):
 
 
 class PersistenceStore(Protocol):
-    """Responsible only for storage (constitution: separation of
-    responsibilities). Deliberately narrow — just enough for the engine to run
-    with zero DB via the in-memory implementation below.
+    """Responsible only for storage. Deliberately narrow — just enough for the
+    engine to run with zero DB via the in-memory implementation below.
 
     Async for the same reason LLMProvider is: a live voice pipeline drives the
     engine from inside an event loop, and Django refuses synchronous ORM calls

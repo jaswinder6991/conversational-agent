@@ -137,3 +137,66 @@ def test_final_summary_is_written_for_the_operator_not_the_employee(tiny_workflo
 def test_an_unknown_language_code_is_passed_through_not_silently_englished(tiny_workflow):
     prompt = build_reply_system_prompt(tiny_workflow, tiny_workflow.slots, language="pt-BR")
     assert "Speak pt-BR" in prompt
+
+
+@pytest.mark.parametrize("build", [build_reply_system_prompt, build_extraction_system_prompt])
+def test_seed_context_reaches_the_model(build, tiny_workflow):
+    """The regression this exists for: `ConversationState.context` is seeded at
+    conversation start (HR knows who it is calling and what date it has on
+    file) but reached neither prompt — the greeting interpolated a couple of
+    keys once and everything else was invisible. Asked "what return date have
+    you got for me?", the agent said it didn't know a value it had been handed
+    before the call began."""
+    prompt = build(
+        tiny_workflow,
+        tiny_workflow.slots,
+        known_slots=[],
+        briefing={"The return date currently on file": "2026-09-01"},
+    )
+    assert "The return date currently on file: 2026-09-01" in prompt
+
+
+@pytest.mark.parametrize("build", [build_reply_system_prompt, build_extraction_system_prompt])
+def test_briefing_block_is_absent_when_there_is_no_seed_context(build, tiny_workflow):
+    prompt = build(tiny_workflow, tiny_workflow.slots, known_slots=[], briefing={})
+    assert "already have on file" not in prompt
+
+
+def test_briefing_skips_keys_the_conversation_was_not_seeded_with(tiny_workflow):
+    """A partially-seeded conversation is not a broken one — an absent key is
+    simply not mentioned, rather than rendering as None to the model."""
+    workflow = tiny_workflow.model_copy(
+        update={
+            "context_labels": {
+                "employee_name": "The employee you are speaking to",
+                "expected_return_date": "The return date currently on file",
+            }
+        }
+    )
+    briefing = workflow.briefing({"employee_name": "David", "language": "en"})
+    assert briefing == {"The employee you are speaking to": "David"}
+
+
+def test_retrieved_passages_reach_the_reply_prompt_with_grounding_rules(tiny_workflow):
+    """The three rules exist because each prevents a different failure: only
+    these extracts (no confident guessing), name the document (a policy claim
+    nobody can trace is worth little), and go back to the question (a grounded
+    answer that abandons the check-in trades one failure for another)."""
+    from engine.knowledge import Passage
+
+    prompt = build_reply_system_prompt(
+        tiny_workflow,
+        tiny_workflow.slots,
+        known_slots=[],
+        passages=[Passage(content="El alta médica la emite el INSS.", source="Guía IT, p. 12", score=0.6)],
+    )
+    assert "El alta médica la emite el INSS." in prompt
+    assert "Guía IT, p. 12" in prompt
+    assert "ONLY the extracts below" in prompt
+    assert "have someone follow up" in prompt
+    assert "return to what you were asking about" in prompt
+
+
+def test_no_policy_block_when_nothing_was_retrieved(tiny_workflow):
+    prompt = build_reply_system_prompt(tiny_workflow, tiny_workflow.slots, known_slots=[], passages=[])
+    assert "extracts below" not in prompt

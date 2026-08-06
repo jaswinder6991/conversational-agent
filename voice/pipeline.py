@@ -14,6 +14,7 @@ from pipecat.transports.base_transport import BaseTransport
 
 from engine.conversation import ConversationRunner
 from engine.workflow import DEFAULT_LANGUAGE
+from knowledge_pgvector.store import PgVectorKnowledgeBase
 from llm_providers.factory import get_llm_provider
 from persistence_django.store import DjangoPersistenceStore
 from voice.engine_processor import ConversationEngineProcessor
@@ -58,7 +59,11 @@ def build_pipeline_worker(
     user_turn = UserTurnProcessor()
 
     engine_processor = ConversationEngineProcessor(
-        runner=ConversationRunner(store=DjangoPersistenceStore(), llm=get_llm_provider()),
+        runner=ConversationRunner(
+            store=DjangoPersistenceStore(),
+            llm=get_llm_provider(),
+            knowledge=PgVectorKnowledgeBase(),
+        ),
         conversation_id=conversation_id,
         fallback_seconds=settings.VOICE_TURN_FALLBACK_SECS,
     )
@@ -88,16 +93,11 @@ def _deepgram_settings(language: str = DEFAULT_LANGUAGE) -> DeepgramSTTSettings:
     It is deliberately short. Turn boundaries are decided by VAD, not by these
     finals — `ConversationEngineProcessor` accumulates transcripts and runs a
     turn only when the user actually stops speaking — so finalising eagerly
-    just gets text to the engine sooner without fragmenting the turn. Before
-    that aggregation existed, a short endpointing split one sentence into
-    several turns and the agent answered stale fragments mid-sentence.
+    just gets text to the engine sooner without fragmenting the turn. 100
+    rather than 300 is Deepgram's recommendation for code-switching.
 
-    If the agent still feels like it cuts in early, the setting to change is
-    the VAD's stop threshold in `build_vad_analyzer`, not these.
-
-    `endpointing` is 100 rather than 300 because that is what Deepgram
-    recommends for code-switching, and it costs nothing here for the reason
-    above — these finals are fragments to accumulate, not turns."""
+    If the agent feels like it cuts in early, the setting to change is the
+    VAD's stop threshold in `build_vad_analyzer`, not these."""
     return DeepgramSTTSettings(
         model=settings.DEEPGRAM_MODEL,
         language=deepgram_language(language),
@@ -112,23 +112,16 @@ def _deepgram_settings(language: str = DEFAULT_LANGUAGE) -> DeepgramSTTSettings:
 MULTILINGUAL = "multi"
 """Deepgram's code-switching mode, and what this pipeline uses by default.
 
-The alternative is pinning STT to the language the conversation started in,
-which sounds harmless and is not: a caller greeted in English who answers in
-Spanish is then transcribed as *garbage* rather than merely answered in the
-wrong language, and the engine extracts nothing from the noise. `multi` on
-nova-3 covers English, Spanish, French, German, Hindi, Russian, Portuguese,
-Japanese, Italian and Dutch, and switches within an utterance.
+This is what makes mid-call language switching work: pinning STT to the
+language the conversation started in means a caller who answers in the other
+language is transcribed as *garbage*, not merely answered in the wrong
+language, and the engine extracts nothing from the noise. Deepgram is
+configured once when the pipeline is built, so unlike the prompt (rebuilt
+every turn) it cannot adapt mid-call — `multi` on nova-3 switches within an
+utterance instead.
 
-It is what makes mid-call language switching work at all. The other two halves
-were already in place: ElevenLabs `eleven_flash_v2_5` is multilingual, so the
-same voice speaks either language with no reconfiguration, and the reply prompt
-is rebuilt every turn from `context["language"]`. STT was the only piece fixed
-for the life of the pipeline, because Deepgram is configured once when the
-pipeline is built and a call cannot rebuild it mid-stream.
-
-Set `DEEPGRAM_LANGUAGE_MODE=fixed` to pin it instead. Worth doing if a
-deployment is genuinely single-language and wants the small accuracy edge a
-dedicated model has over the multilingual one."""
+Set `DEEPGRAM_LANGUAGE_MODE=fixed` to pin it, for a genuinely single-language
+deployment that wants the small accuracy edge of a dedicated model."""
 
 _DEEPGRAM_LANGUAGES = {"en": "en-US", "es": "es"}
 """Conversation language -> Deepgram language code, for pinned mode.

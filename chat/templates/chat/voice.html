@@ -25,9 +25,11 @@ gathering to finish and send a complete offer rather than trickling candidates.
     * { box-sizing: border-box; }
     body {
       font-family: system-ui, -apple-system, sans-serif; color: #111827;
-      max-width: 680px; margin: 0 auto; padding: 1.5rem 1rem 2rem;
+      max-width: 960px; margin: 0 auto; padding: 1.5rem 1rem 2rem;
       display: flex; flex-direction: column; min-height: 100vh;
     }
+    .layout { display: flex; gap: 1.5rem; align-items: flex-start; flex: 1; }
+    .main { flex: 1; min-width: 0; display: flex; flex-direction: column; align-self: stretch; }
     h1 { font-size: 1.15rem; margin: 0 0 .25rem; }
     .meta { color: var(--muted); font-size: .78rem; margin: 0 0 1rem; }
     .meta a { color: var(--muted); }
@@ -69,6 +71,41 @@ gathering to finish and send a complete offer rather than trickling candidates.
 
     .complete { background: #fef9c3; padding: 1rem; border-radius: .5rem; margin-top: 1rem; }
     pre { background: #fff; padding: .75rem; border-radius: .4rem; overflow-x: auto; font-size: .8rem; }
+
+    /* The slot panel: the engine's state machine, live from Postgres. */
+    .slots {
+      width: 230px; flex-shrink: 0; position: sticky; top: 1rem;
+      border: 1px solid var(--line); border-radius: .6rem; padding: .75rem .85rem;
+      font-size: .78rem;
+    }
+    .slots h2 {
+      font-size: .72rem; text-transform: uppercase; letter-spacing: .04em;
+      color: var(--muted); margin: 0 0 .6rem;
+    }
+    .slot {
+      display: flex; flex-direction: column; gap: .1rem;
+      padding: .35rem 0 .35rem .6rem; border-left: 3px solid #d1d5db;
+    }
+    .slot + .slot { margin-top: .25rem; }
+    .slot-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .74rem; }
+    .slot-status { color: var(--muted); font-size: .7rem; }
+    .slot-value { overflow-wrap: anywhere; }
+    .slot-error { color: #92400e; font-size: .72rem; }
+    .slot.filled { border-left-color: #16a34a; }
+    .slot.filled .slot-status { color: #16a34a; }
+    .slot.needs_clarification { border-left-color: #d97706; }
+    .slot.needs_clarification .slot-status { color: #d97706; }
+    .slot.deferred { border-left-color: #9333ea; }
+    .slot.deferred .slot-status { color: #9333ea; }
+    .slot.refused { border-left-color: #dc2626; }
+    .slot.refused .slot-status { color: #dc2626; }
+    .slot.not_applicable { opacity: .45; }
+    .slot.not_applicable .slot-name { text-decoration: line-through; }
+
+    @media (max-width: 760px) {
+      .layout { flex-direction: column; }
+      .slots { width: 100%; position: static; order: 2; }
+    }
   </style>
 </head>
 <body>
@@ -100,15 +137,24 @@ gathering to finish and send a complete offer rather than trickling candidates.
     <button id="call">Start call</button>
   </div>
 
-  <div class="transcript" id="transcript"></div>
+  <div class="layout">
+    <div class="main">
+      <div class="transcript" id="transcript"></div>
 
-  <p class="hint" id="hint">
-    The agent speaks first. Answer out loud — and try switching language
-    mid-call: say <em>“can we do this in Spanish?”</em> and it will follow you.
-    <br>This transcript is read from the database, not the audio pipeline.
-  </p>
+      <p class="hint" id="hint">
+        The agent speaks first. Answer out loud — and try switching language
+        mid-call: say <em>“can we do this in Spanish?”</em> and it will follow you.
+        <br>This transcript is read from the database, not the audio pipeline.
+      </p>
 
-  <div id="output"></div>
+      <div id="output"></div>
+    </div>
+
+    <aside class="slots" aria-label="Slot state">
+      <h2>Slots</h2>
+      <div id="slots"></div>
+    </aside>
+  </div>
 
   <audio id="audio" autoplay></audio>
 
@@ -127,6 +173,20 @@ gathering to finish and send a complete offer rather than trickling candidates.
 
     async function startCall() {
       el("call").disabled = true;
+
+      // getUserMedia only exists in a secure context (https, or http on
+      // localhost/127.0.0.1). Reached any other way — a LAN IP, a tunnel —
+      // the API is simply absent and a naive call would fail silently.
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setStatus(
+          "Microphone access is unavailable here — open the app at http://localhost:8000 " +
+          "(mic access needs a secure context) and check the browser's microphone permission.",
+          "error"
+        );
+        el("call").disabled = false;
+        return;
+      }
+
       setStatus("Requesting microphone…");
 
       let mic;
@@ -134,46 +194,62 @@ gathering to finish and send a complete offer rather than trickling candidates.
         mic = await navigator.mediaDevices.getUserMedia({ audio: true });
       } catch (err) {
         // By far the most common failure, and the one where a generic
-        // "something went wrong" wastes the most time.
-        setStatus("Microphone permission denied — allow it and reload.", "error");
+        // "something went wrong" wastes the most time. A remembered "Block"
+        // rejects instantly with no prompt, which looks like nothing happened.
+        console.error("getUserMedia failed:", err);
+        setStatus(
+          "Microphone blocked (" + err.name + ") — click the mic/lock icon in the " +
+          "address bar, allow the microphone, and reload.",
+          "error"
+        );
         el("call").disabled = false;
         return;
       }
 
       setStatus("Connecting…");
-      pc = new RTCPeerConnection();
-      mic.getTracks().forEach((track) => pc.addTrack(track, mic));
-      // The bot's audio. Without a transceiver the offer advertises no place to
-      // send it and the call connects silently in one direction.
-      pc.addTransceiver("audio", { direction: "recvonly" });
-      pc.ontrack = (event) => { el("audio").srcObject = event.streams[0]; };
+      try {
+        pc = new RTCPeerConnection();
+        mic.getTracks().forEach((track) => pc.addTrack(track, mic));
+        // The bot's audio. Without a transceiver the offer advertises no place
+        // to send it and the call connects silently in one direction.
+        pc.addTransceiver("audio", { direction: "recvonly" });
+        pc.ontrack = (event) => { el("audio").srcObject = event.streams[0]; };
 
-      pc.onconnectionstatechange = () => {
-        if (pc.connectionState === "connected") setStatus("Connected — the agent will speak first.", "live");
-        if (pc.connectionState === "failed") setStatus("Connection failed.", "error");
-        if (pc.connectionState === "disconnected" || pc.connectionState === "closed") endCall("Call ended.");
-      };
+        pc.onconnectionstatechange = () => {
+          if (pc.connectionState === "connected") setStatus("Connected — the agent will speak first.", "live");
+          if (pc.connectionState === "failed") setStatus("Connection failed.", "error");
+          if (pc.connectionState === "disconnected" || pc.connectionState === "closed") endCall("Call ended.");
+        };
 
-      await pc.setLocalDescription(await pc.createOffer());
-      await iceGatheringComplete(pc);
+        await pc.setLocalDescription(await pc.createOffer());
+        await iceGatheringComplete(pc);
 
-      const response = await fetch("/api/offer", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sdp: pc.localDescription.sdp,
-          type: pc.localDescription.type,
-          conversation_id: conversationId,
-        }),
-      });
+        const response = await fetch("/api/offer", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sdp: pc.localDescription.sdp,
+            type: pc.localDescription.type,
+            conversation_id: conversationId,
+          }),
+        });
 
-      if (!response.ok) {
-        setStatus("The server refused the call (" + response.status + ").", "error");
+        if (!response.ok) {
+          setStatus("The server refused the call (" + response.status + ").", "error");
+          el("call").disabled = false;
+          return;
+        }
+
+        await pc.setRemoteDescription(await response.json());
+      } catch (err) {
+        // Whatever went wrong, "nothing happened" is the one unacceptable
+        // outcome — say what failed, on the page and in the console.
+        console.error("call setup failed:", err);
+        setStatus("Call setup failed: " + (err.message || err.name || err), "error");
+        if (pc) { pc.close(); pc = null; }
         el("call").disabled = false;
         return;
       }
-
-      await pc.setRemoteDescription(await response.json());
       el("call").textContent = "Hang up";
       el("call").className = "hangup";
       el("call").disabled = false;
@@ -224,6 +300,25 @@ gathering to finish and send a complete offer rather than trickling candidates.
       }
 
       el("lang").textContent = data.language;
+
+      el("slots").replaceChildren(
+        ...(data.slots || []).map((slot) => {
+          const div = document.createElement("div");
+          div.className = "slot " + slot.status;
+          const add = (cls, text) => {
+            if (!text) return;
+            const span = document.createElement("span");
+            span.className = cls;
+            span.textContent = text;
+            div.appendChild(span);
+          };
+          add("slot-name", slot.name);
+          add("slot-status", slot.status_label);
+          add("slot-value", slot.value);
+          add("slot-error", slot.last_error);
+          return div;
+        })
+      );
 
       if (data.messages.length !== lastRendered) {
         lastRendered = data.messages.length;

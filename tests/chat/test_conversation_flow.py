@@ -53,13 +53,16 @@ def test_expected_return_date_is_reachable_and_produces_delayed_status(client):
     assert row.context["expected_return_date"] == EXPECTED_RETURN
 
     conv_url = reverse("chat:conversation", args=[row.id])
-    for answer in ["yes", REVISED_RETURN, "yes", "no", "morning", "no"]:  # revised, later date
+    # The revised, later date opens return_delay_reason, so a delayed return
+    # costs one extra answer: the reason.
+    for answer in ["yes", REVISED_RETURN, "physio pushed it back", "yes", "no", "morning", "no"]:
         row.refresh_from_db()
         client.post(conv_url, {"message": answer, "turn_index": row.turn_index})
 
     row.refresh_from_db()
     assert row.is_complete is True
     assert row.structured_output["return_status"] == "delayed"
+    assert row.structured_output["return_delay_reason"] == "physio pushed it back"
 
 
 def test_get_conversation_renders_transcript_and_form(client):

@@ -1,5 +1,7 @@
 django>=5.0,<6.0
 psycopg[binary]>=3.1,<4.0
+pgvector>=0.3,<1.0        # vector column + similarity search for the knowledge base
+pypdf>=5.0,<7.0           # PDF text extraction, seeding only
 pydantic>=2.6,<3.0
 openai>=1.40,<3.0
 python-dotenv>=1.0,<2.0
@@ -8,5 +10,7 @@ gunicorn>=22.0,<23.0
 # Voice pipeline. Only imported by voice/ — the Django text path does not need it.
 pipecat-ai[deepgram,elevenlabs,openai,silero,webrtc]>=1.7,<2.0
 pipecat-ai-prebuilt>=0.1,<1.0   # browser client for the dev runner
+# The app itself is pure Django ASGI. fastapi is here only because pipecat's
+# development runner (`python -m voice.bot`) imports it without declaring it.
 fastapi>=0.115,<1.0
 uvicorn>=0.30,<1.0

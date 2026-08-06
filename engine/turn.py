@@ -7,6 +7,7 @@ from typing import Awaitable, Callable
 from pydantic import BaseModel, ConfigDict, Field
 
 from engine.events import ConversationEvent, EventType
+from engine.knowledge import KnowledgeBase, NullKnowledgeBase, Passage
 from engine.llm import LLMProvider
 from engine.schema import KnownSlot, SlotExtraction, SlotExtractions
 from engine.state import ConversationState, Message, SlotState, SlotStatus
@@ -18,6 +19,18 @@ logger = logging.getLogger(__name__)
 ReplyChunkHandler = Callable[[str], Awaitable[None]]
 """Called with each piece of the agent's reply as it is generated, so a
 streaming transport can start speaking before the turn has finished."""
+
+EXTRACTION_TRANSCRIPT_WINDOW = 6
+"""How many trailing messages the extraction call sees (the reply call always
+sees everything).
+
+Extraction's job is to record what the *latest* message said; conversation
+memory reaches it through the known-slots block, not the transcript. Handed
+the full transcript, a model re-derives values from turns long past — "I'll be
+a week late" from turn 2 gets re-applied to whatever date is now on file, and
+a settled answer flaps between values on turns that never mentioned it. A
+short window keeps enough context to resolve "yes, that would help" against
+the question it answers, and makes deep re-derivation impossible."""
 
 
 class TurnOutcome(BaseModel):
@@ -33,11 +46,10 @@ class TurnPlan(BaseModel):
     """What the engine needs answered before it can advance a turn: which slots
     are still open, and what it already knows that the user might revise.
 
-    Exists so a caller can interleave work between deciding *what to ask about*
-    and applying *what came back*. The voice pipeline starts streaming audio
-    from `open_slots` while extraction is still in flight; the text adapter
-    just runs both together. Neither owns any conversation logic — the engine
-    still decides everything, it just does it in two steps instead of one."""
+    Splits a turn into "decide what to ask about" and "apply what came back",
+    which is what lets `handle_turn` run the reply and the extraction
+    concurrently, and lets `complete`/`failed_turn` finish a turn without
+    another LLM call."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -71,9 +83,17 @@ class TurnEngine:
     and a long-lived voice pipeline process without them sharing memory, and
     what makes a dropped voice bot recoverable rather than a lost conversation."""
 
-    def __init__(self, llm: LLMProvider, max_attempts_per_slot: int = 3) -> None:
+    def __init__(
+        self,
+        llm: LLMProvider,
+        max_attempts_per_slot: int = 3,
+        knowledge: KnowledgeBase | None = None,
+    ) -> None:
         self._llm = llm
         self._max_attempts_per_slot = max_attempts_per_slot
+        # Defaults to a null implementation rather than None, so "no knowledge
+        # base" needs no branch anywhere below.
+        self._knowledge = knowledge or NullKnowledgeBase()
 
     def start(self, state: ConversationState, workflow: WorkflowDefinition) -> TurnOutcome:
         """Opening turn: no user message yet, just the greeting."""
@@ -95,9 +115,8 @@ class TurnEngine:
         they are deliberately *concurrent*: extraction is dispatched first, then
         the reply is streamed while it is still in flight. Measured against a
         real model, the reply's first token lands around 1s while extraction
-        takes about 4s — so serialising them would mean roughly three seconds of
-        dead air on every voice turn, which is precisely what the old single
-        forced-tool-call design did.
+        takes about 4s — serialising them would put ~3s of dead air on every
+        voice turn.
 
         Pass `on_reply_chunk` to receive the reply as it is generated (the voice
         pipeline pushes each chunk into TTS, so audio starts on the first
@@ -112,13 +131,35 @@ class TurnEngine:
         # Dispatched before the reply stream is opened so the slower of the two
         # calls gets a head start.
         language = state.context.get("language", DEFAULT_LANGUAGE)
+        briefing = workflow.briefing(state.context)
+
+        # Before the reply, because the reply is what cites them. The knowledge
+        # base decides whether this turn is worth a search at all, so an
+        # ordinary answer costs nothing; a question costs one lookup. Failures
+        # are the implementation's problem — search never raises.
+        passages = await self._knowledge.search(_last_user_text(transcript))
+        if passages:
+            # Onto the plan's events, which every exit path from here folds
+            # into its outcome — including `failed_turn`.
+            plan.events.append(
+                self._event(
+                    plan.state,
+                    EventType.KNOWLEDGE_RETRIEVED,
+                    detail={
+                        "sources": [p.source for p in passages],
+                        "top_score": round(passages[0].score, 4),
+                    },
+                )
+            )
+
         extraction = asyncio.create_task(
             self._llm.extract_slots(
-                transcript=transcript,
+                transcript=transcript[-EXTRACTION_TRANSCRIPT_WINDOW:],
                 open_slots=plan.open_slots,
                 known_slots=plan.known_slots,
                 clarifications=plan.clarifications,
                 pending_confirmation=plan.pending_confirmation,
+                briefing=briefing,
                 workflow=workflow,
                 language=language,
             )
@@ -132,6 +173,8 @@ class TurnEngine:
                 known_slots=plan.known_slots,
                 clarifications=plan.clarifications,
                 pending_confirmation=plan.pending_confirmation,
+                briefing=briefing,
+                passages=passages,
                 workflow=workflow,
                 language=language,
             ):
@@ -248,17 +291,14 @@ class TurnEngine:
         }
 
         # Applied to a fixpoint rather than in one pass, because an extraction
-        # can *open* the slot another extraction in the same batch belongs to.
+        # can *open* the slot another extraction in the same batch belongs to:
         # "No, and I'd rather not say why" answers `open_to_transfer` and
         # refuses `decline_reason`, but `decline_reason` is NOT_APPLICABLE
         # until the first one lands — a single pass silently discards the
-        # second half of what the user said. Same shape as "yes, I can't stand
-        # for long periods" filling both `accommodation_needed` and
-        # `accommodation_details`.
-        #
-        # Each round applies whatever is currently applicable, then re-runs the
-        # branch predicates so the next round sees the slots that just opened.
-        # Terminates because a round that applies nothing new stops the loop.
+        # second half of what the user said. Each round applies whatever is
+        # currently applicable, then re-runs the branch predicates so the next
+        # round sees the slots that just opened. Terminates because a round
+        # that applies nothing new stops the loop.
         pending = list(extractions)
         while pending:
             deferred_to_next_round: list[SlotExtraction] = []
@@ -268,7 +308,9 @@ class TurnEngine:
                 if slot_def is None:
                     continue
                 if state.slots[slot_def.name].status in revisable:
-                    events.append(self._apply_extraction(state, slot_def, extraction))
+                    event = self._apply_extraction(state, slot_def, extraction)
+                    if event is not None:
+                        events.append(event)
                     applied_any = True
                 else:
                     deferred_to_next_round.append(extraction)
@@ -304,7 +346,7 @@ class TurnEngine:
 
     def _apply_extraction(
         self, state: ConversationState, slot_def: SlotDefinition, extraction: SlotExtraction
-    ) -> ConversationEvent:
+    ) -> ConversationEvent | None:
         slot_state = state.slots[slot_def.name]
 
         if extraction.resolution == "refused":
@@ -340,6 +382,14 @@ class TurnEngine:
                 detail={"reason": "validation_failed", "rejected_value": _jsonable(extraction.value), "error": str(exc)},
                 explanation=str(exc),
             )
+
+        # The model re-reporting a value that is already on file is not a
+        # revision — nothing changes, so no event. Without this, every
+        # re-report lands in the event log as another SLOT_FILLED. Compared in
+        # JSON form because the stored value has been through the JSONB column
+        # (a date comes back as its ISO string) while `cleaned` has not.
+        if slot_state.status == SlotStatus.FILLED and _jsonable(slot_state.value) == _jsonable(cleaned):
+            return None
 
         # Only when it *changed*: a model that re-reports the same value every
         # turn would otherwise keep the conversation alive indefinitely.
@@ -505,3 +555,10 @@ def _jsonable(value):
     if hasattr(value, "isoformat"):
         return value.isoformat()
     return value
+
+
+def _last_user_text(transcript: list[Message]) -> str:
+    for message in reversed(transcript):
+        if message.role == "user":
+            return message.content
+    return ""

@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from engine.state import ConversationState
 
@@ -74,12 +74,36 @@ class WorkflowDefinition(BaseModel):
     surfaces as a KeyError at conversation start, which is the right place for
     it to fail."""
 
+    context_labels: dict[str, str] = Field(default_factory=dict)
+    """Context key -> how to describe that value to the model.
+
+    `ConversationState.context` holds what the organisation already knew before
+    the conversation started. Without this, none of it reaches the model: the
+    greeting interpolates a couple of keys once and everything else is
+    invisible, so an employee asking "what date have you got for me?" gets told
+    the agent doesn't know — about a value seeded at conversation start.
+
+    Declared per workflow rather than dumped wholesale, because `context` also
+    carries control values that are nobody's business in a prompt (`language`)
+    and raw keys mean little unlabelled — `expected_return_date: 2026-09-01`
+    needs to be introduced as the date on file that the employee may revise.
+    Keys absent from the context are skipped, so a partially-seeded
+    conversation is not a broken one."""
+
     @field_validator("opening_messages")
     @classmethod
     def _require_default_language(cls, value: dict[str, str]) -> dict[str, str]:
         if DEFAULT_LANGUAGE not in value:
             raise ValueError(f"opening_messages must include a {DEFAULT_LANGUAGE!r} entry")
         return value
+
+    def briefing(self, context: dict[str, Any]) -> dict[str, str]:
+        """What the organisation already knows, labelled for the prompt."""
+        return {
+            label: str(context[key])
+            for key, label in self.context_labels.items()
+            if context.get(key) not in (None, "")
+        }
 
     def opening_message(self, context: dict[str, Any]) -> str:
         """The greeting for this conversation's language, filled from context."""

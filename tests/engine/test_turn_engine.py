@@ -420,3 +420,153 @@ def test_language_is_on_the_container_and_not_a_slot():
     # Omittable, unlike SlotExtraction.value: "not reported" has to be a legal
     # and meaningful answer here, because it is the answer nearly every turn.
     assert "language" not in schema.get("required", [])
+
+
+async def test_rereporting_an_unchanged_value_is_not_an_event(toy_workflow, new_state):
+    """Extraction models re-derive from the whole transcript and re-report
+    values that are already on file. That is not a revision: state must not
+    change and the event log must not record another SLOT_FILLED — six
+    identical "filled" events for one answer make the admin log unreadable."""
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(agent_message="Got it.", extractions=[SlotExtraction(slot_name="confirmed", value=True, resolution="answered")]),
+            TurnScript(agent_message="Anything else?", extractions=[SlotExtraction(slot_name="confirmed", value=True, resolution="answered")]),
+        ]
+    )
+    engine = TurnEngine(llm=fake)
+    transcript = [_msg("agent", "Hello there")]
+
+    outcome1 = await engine.handle_turn(new_state, toy_workflow, transcript + [_msg("user", "yes")])
+    assert outcome1.new_state.slots["confirmed"].status == SlotStatus.FILLED
+    assert sum(e.event_type == EventType.SLOT_FILLED for e in outcome1.events) == 1
+
+    outcome2 = await engine.handle_turn(
+        outcome1.new_state, toy_workflow, transcript + [_msg("user", "nothing new")]
+    )
+    assert outcome2.new_state.slots["confirmed"].status == SlotStatus.FILLED
+    assert outcome2.new_state.slots["confirmed"].value is True
+    assert not any(e.event_type == EventType.SLOT_FILLED for e in outcome2.events)
+
+
+async def test_a_genuinely_changed_value_still_lands_and_logs(toy_workflow, new_state):
+    """The no-op guard must not swallow real revisions."""
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(agent_message="Got it.", extractions=[SlotExtraction(slot_name="confirmed", value=True, resolution="answered")]),
+            TurnScript(agent_message="Updated.", extractions=[SlotExtraction(slot_name="confirmed", value=False, resolution="answered")]),
+        ]
+    )
+    engine = TurnEngine(llm=fake)
+    transcript = [_msg("agent", "Hello there")]
+
+    outcome1 = await engine.handle_turn(new_state, toy_workflow, transcript + [_msg("user", "yes")])
+    outcome2 = await engine.handle_turn(
+        outcome1.new_state, toy_workflow, transcript + [_msg("user", "actually no")]
+    )
+    assert outcome2.new_state.slots["confirmed"].value is False
+    assert any(e.event_type == EventType.SLOT_FILLED and e.slot_name == "confirmed" for e in outcome2.events)
+
+
+async def test_rereported_value_is_a_noop_even_across_a_jsonb_round_trip():
+    """A stored date comes back from the JSONB column as its ISO string, while
+    the validator returns a `date` — the no-op comparison must not mistake that
+    type difference for a revision, or every re-report of an unchanged date
+    logs another SLOT_FILLED."""
+    from datetime import date
+
+    from engine.state import SlotState
+
+    def to_date(value):
+        return date.fromisoformat(str(value))
+
+    workflow = WorkflowDefinition(
+        name="t",
+        objective="test",
+        opening_messages={"en": "hi"},
+        slots=[
+            SlotDefinition(name="when", description="a date", validate_value=to_date),
+            SlotDefinition(name="confirmed", description="yes/no", validate_value=_bool_only),
+        ],
+        build_output=lambda state: _Unused(),
+    )
+    state = ConversationState(
+        workflow_name="t",
+        slots={
+            # What load_state actually hands the engine after Postgres: the
+            # date is an ISO string, not a date object.
+            "when": SlotState(name="when", status=SlotStatus.FILLED, value="2026-09-08"),
+            "confirmed": SlotState(name="confirmed"),
+        },
+    )
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(
+                agent_message="Noted.",
+                extractions=[SlotExtraction(slot_name="when", value="2026-09-08", resolution="answered")],
+            )
+        ]
+    )
+
+    outcome = await TurnEngine(llm=fake).handle_turn(
+        state, workflow, [_msg("agent", "hi"), _msg("user", "still the 8th")]
+    )
+    assert not any(e.event_type == EventType.SLOT_FILLED for e in outcome.events)
+    assert outcome.new_state.slots["when"].status == SlotStatus.FILLED
+
+
+# --- Knowledge base (RAG) ------------------------------------------------------
+
+
+async def test_retrieved_passages_reach_the_reply_and_are_logged(toy_workflow, new_state):
+    """Grounding is for the spoken half only: the record is built from what the
+    employee said, and a policy document is not evidence about them."""
+    from engine.knowledge import Passage
+    from tests.support.fake_knowledge import ScriptedKnowledgeBase
+
+    knowledge = ScriptedKnowledgeBase(
+        [Passage(content="El alta médica la emite el INSS.", source="Guía IT, p. 12", score=0.61)]
+    )
+    fake = ScriptedFakeLLMProvider(turn_script=[TurnScript(agent_message="It's issued by the INSS.")])
+    engine = TurnEngine(llm=fake, knowledge=knowledge)
+
+    outcome = await engine.handle_turn(
+        new_state, toy_workflow, [_msg("agent", "hi"), _msg("user", "what is the alta médica?")]
+    )
+
+    assert knowledge.queries == ["what is the alta médica?"]
+    reply_call = next(c for c in fake.calls if c["method"] == "stream_reply")
+    assert reply_call["passages"] == ["Guía IT, p. 12"]
+    extraction_call = next(c for c in fake.calls if c["method"] == "extract_slots")
+    assert extraction_call["passages"] == []
+
+    retrieved = [e for e in outcome.events if e.event_type == EventType.KNOWLEDGE_RETRIEVED]
+    assert len(retrieved) == 1
+    assert retrieved[0].detail["sources"] == ["Guía IT, p. 12"]
+
+
+async def test_an_unseeded_knowledge_base_changes_nothing(toy_workflow, new_state):
+    """The whole point of making it optional: a reviewer who never runs the
+    seed command gets the conversation that existed before RAG did."""
+    from tests.support.fake_knowledge import ScriptedKnowledgeBase
+
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[TurnScript(agent_message="Got it.", extractions=[SlotExtraction(slot_name="confirmed", value=True, resolution="answered")])]
+    )
+    engine = TurnEngine(llm=fake, knowledge=ScriptedKnowledgeBase([]))
+
+    outcome = await engine.handle_turn(
+        new_state, toy_workflow, [_msg("agent", "hi"), _msg("user", "yes")]
+    )
+
+    assert outcome.new_state.slots["confirmed"].value is True
+    assert not any(e.event_type == EventType.KNOWLEDGE_RETRIEVED for e in outcome.events)
+    reply_call = next(c for c in fake.calls if c["method"] == "stream_reply")
+    assert reply_call["passages"] == []
+
+
+async def test_no_knowledge_base_at_all_is_the_default(toy_workflow, new_state):
+    fake = ScriptedFakeLLMProvider(turn_script=[TurnScript(agent_message="Got it.")])
+    outcome = await TurnEngine(llm=fake).handle_turn(
+        new_state, toy_workflow, [_msg("agent", "hi"), _msg("user", "hello?")]
+    )
+    assert outcome.agent_message == "Got it."

@@ -20,19 +20,39 @@ def _accommodation_details_relevant(state: ConversationState) -> bool:
     return slot_value(state, "accommodation_needed") is True
 
 
-def _return_is_overdue(state: ConversationState) -> bool:
-    """The date they gave has already gone past.
+def _expected_return_date(state: ConversationState) -> date | None:
+    raw = state.context.get("expected_return_date")
+    if raw is None:
+        return None
+    if isinstance(raw, date):
+        return raw
+    try:
+        return date.fromisoformat(str(raw))
+    except ValueError:
+        return None
 
-    A past return date is not a bad answer to reject — it is the most useful
-    thing anyone says on this call. Somebody who was due back last week and is
-    still on the phone to an automated check-in is a case a human needs to see
-    today, and asking why is how it gets a reason attached.
 
-    This is why `RETURN_DATE` allows dates in the past at all. Validation
-    decides whether a value is *readable*; the branch decides what it *means*.
-    Conflating the two throws away the answer that matters most."""
+def _return_needs_a_reason(state: ConversationState) -> bool:
+    """The return is later than planned — either the date has already gone
+    past, or the date they gave is later than the one HR had on file.
+
+    Overdue is the case that matters most: somebody who was due back last week
+    and is still on the phone to an automated check-in is a case a human needs
+    to see today, and asking why is how it gets a reason attached. That is why
+    `RETURN_DATE` allows dates in the past at all — validation decides whether
+    a value is *readable*; this branch decides what it *means*.
+
+    Delayed is the everyday case: "I'll be a week late" deserves a gentle
+    "anything going on?" while they're still on the line, and it is the reason
+    the output's `return_status` can say `delayed` with an explanation attached
+    rather than leaving HR to guess."""
     return_date = slot_date(state, "return_date")
-    return return_date is not None and return_date < date.today()
+    if return_date is None:
+        return False
+    if return_date < date.today():
+        return True
+    expected = _expected_return_date(state)
+    return expected is not None and return_date > expected
 
 
 AVAILABILITY_CONFIRMED = SlotDefinition(
@@ -59,11 +79,12 @@ RETURN_DATE = SlotDefinition(
 RETURN_DELAY_REASON = SlotDefinition(
     name="return_delay_reason",
     description=(
-        "Why the employee has not returned by the date they gave, in their own words "
-        "(e.g. 'still waiting on a physio referral'). Ask once, gently — they may be "
-        "unwell or embarrassed. Take whatever they offer and move on."
+        "Why the employee's return is later than planned — the date has gone past, "
+        "or the date they gave is later than the originally scheduled one. In their "
+        "own words (e.g. 'still waiting on a physio referral'). Ask once, gently — "
+        "they may be unwell or embarrassed. Take whatever they offer and move on."
     ),
-    is_relevant=_return_is_overdue,
+    is_relevant=_return_needs_a_reason,
     validate_value=non_empty_str,
 )
 

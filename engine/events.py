@@ -17,6 +17,7 @@ class EventType(str, Enum):
     LLM_RETRY = "llm_retry"
     LLM_ERROR = "llm_error"
     LANGUAGE_CHANGED = "language_changed"
+    KNOWLEDGE_RETRIEVED = "knowledge_retrieved"
     CONVERSATION_COMPLETED = "conversation_completed"
     FINAL_SYNTHESIS_FAILED = "final_synthesis_failed"
 

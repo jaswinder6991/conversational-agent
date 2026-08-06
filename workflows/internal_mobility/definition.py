@@ -35,6 +35,11 @@ INTERNAL_MOBILITY_WORKFLOW = WorkflowDefinition(
         "say, move on. If they answer something you haven't asked yet, take it."
     ),
     slots=INTERNAL_MOBILITY_SLOTS,
+    context_labels={
+        "employee_name": "The employee you are speaking to",
+        "current_site": "The site they work at today",
+        "city": "The city all of these sites are in",
+    },
     # The greeting deliberately does not enumerate the sites. It cannot exclude
     # the one the employee already works at — `opening_message` formats a static
     # template against `context`, and building a per-conversation list would put

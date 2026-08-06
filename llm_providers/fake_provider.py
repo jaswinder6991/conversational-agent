@@ -4,6 +4,7 @@ from collections.abc import Callable
 from typing import AsyncIterator
 
 from engine.exceptions import LLMFailure
+from engine.knowledge import Passage
 from engine.schema import FinalSynthesis, KnownSlot, SlotExtraction, SlotExtractions
 from engine.state import Message
 from engine.workflow import SlotDefinition, WorkflowDefinition
@@ -93,12 +94,14 @@ class ScriptedFakeLLMProvider:
         known_slots: list[KnownSlot] | None = None,
         clarifications: dict[str, str] | None = None,
         pending_confirmation: dict[str, str] | None = None,
+        briefing: dict[str, str] | None = None,
+        passages: list[Passage] | None = None,
         workflow: WorkflowDefinition,
         language: str = "en",
     ) -> AsyncIterator[str]:
         self._record(
             "stream_reply", transcript, open_slots, known_slots, language, clarifications,
-            pending_confirmation,
+            pending_confirmation, briefing, passages,
         )
         turn = self._turn_for("stream_reply", transcript, open_slots)
         if turn.reply_error is not None:
@@ -115,12 +118,13 @@ class ScriptedFakeLLMProvider:
         known_slots: list[KnownSlot] | None = None,
         clarifications: dict[str, str] | None = None,
         pending_confirmation: dict[str, str] | None = None,
+        briefing: dict[str, str] | None = None,
         workflow: WorkflowDefinition,
         language: str = "en",
     ) -> SlotExtractions:
         self._record(
             "extract_slots", transcript, open_slots, known_slots, language, clarifications,
-            pending_confirmation,
+            pending_confirmation, briefing,
         )
         turn = self._turn_for("extract_slots", transcript, open_slots)
         if turn.extraction_error is not None:
@@ -149,6 +153,8 @@ class ScriptedFakeLLMProvider:
         language="en",
         clarifications=None,
         pending_confirmation=None,
+        briefing=None,
+        passages=None,
     ) -> None:
         self.calls.append(
             {
@@ -164,6 +170,8 @@ class ScriptedFakeLLMProvider:
                 # sit behind green tests.
                 "clarifications": dict(clarifications or {}),
                 "pending_confirmation": dict(pending_confirmation or {}),
+                "briefing": dict(briefing or {}),
+                "passages": [p.source for p in passages or []],
             }
         )
 
