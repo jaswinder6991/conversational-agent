@@ -2,7 +2,7 @@
 
 An AI-powered conversational platform that proactively checks in with frontline employees before they return from extended leave — confirming their return date, medical clearance, accommodation needs, and manager follow-up preferences — while collecting structured, validated data for HR.
 
-It is the first tenant of a small, reusable conversational engine — not the whole of it. Workflows are typed Python objects, the engine contains no business-specific logic, and the same conversation can be driven from a text chat page or a live voice call with zero changes to the engine. A second workflow (an internal-mobility check-in about relocating to a new office) runs on the same engine to prove that, and conversations run in English or Spanish.
+It is the first tenant of a small, reusable conversational engine — not the whole of it. Workflows are typed Python objects, the engine contains no business-specific logic, and the same conversation can be driven from a text chat page or a live voice call with zero changes to the engine. A second workflow (an internal-mobility check-in about moving to another site in the same city) runs on the same engine to prove that, and conversations run in English or Spanish.
 
 ## Setup instructions
 
@@ -30,12 +30,11 @@ docker compose up
 # Seeding from the command line, if you'd rather not click:
 docker compose run --rm web python manage.py seed_demo_conversation --employee-name David
 docker compose run --rm web python manage.py seed_demo_conversation \
-  --workflow internal_mobility_v1 --employee-name Priya \
-  --current-location Berlin --new-location Lisbon
+  --workflow internal_mobility_v1 --employee-name Priya --current-site "Zona Franca"
 docker compose run --rm web python manage.py seed_demo_conversation --language es
 ```
 
-Conversations can also be started straight from a URL — this is what the landing page links to: `/chat/new/?workflow=internal_mobility_v1&employee_name=Priya&current_location=Berlin&new_location=Lisbon&language=es`
+Conversations can also be started straight from a URL — this is what the landing page links to: `/chat/new/?workflow=internal_mobility_v1&employee_name=Priya&current_site=Zona+Franca&language=es`
 
 </details>
 
@@ -128,16 +127,16 @@ Workflows register themselves by import: `chat/apps.py` imports `workflows.emplo
 
 ### Two workflows, one engine
 
-`workflows/employee_return/` and `workflows/internal_mobility/` are separate tenants of the same platform. The second was added to test the claim the first one makes — and adding it cost four files (`slots.py`, `output.py`, `definition.py`, tests) plus one import line in `chat/apps.py`. **No file under `engine/` changed.**
+`workflows/employee_return/` and `workflows/internal_mobility/` are separate tenants of the same platform. The second was added to test the claim the first one makes — and adding it cost five files (`slots.py`, `sites.py`, `output.py`, `definition.py`, tests) plus one import line in `chat/apps.py`. **No file under `engine/` changed.**
 
 | | `employee_return_v1` | `internal_mobility_v1` |
 |---|---|---|
-| Purpose | Check-in before returning from extended leave | Gauge interest in relocating to a new office |
-| Slots | 6 | 5 |
-| Branching | `accommodation_details` opens when its parent is **True** | `decline_reason` opens when its parent is **False**; `support_details` is a two-level chain |
+| Purpose | Check-in before returning from extended leave | Gauge interest in moving to another site in the same city |
+| Slots | 10 (7 on the median path) | 7 |
+| Branching | `accommodation_details` and `weekly_hours` open when their parent is **True**; `return_delay_reason` opens on a *value*, not a yes/no | `decline_reason` opens when its parent is **False**; `support_details` is a two-level chain |
 | Derived output | `return_status` from a date comparison; `manager_follow_up` flags anything unresolved | `mobility_status` three-way; `recruiter_follow_up` deliberately narrow — a decline *with* a reason needs no human |
 
-The inverse branch is the interesting one. `employee_return` only ever opens a child slot when its parent is true, so the engine could in principle have been fitted to that shape. `decline_reason` opens on `open_to_relocation is False`, and the engine handles it without knowing the difference — it re-evaluates predicates each turn and flips `NOT_APPLICABLE` in whichever direction they moved.
+The inverse branch is the interesting one. `employee_return` only ever opens a child slot when its parent is true, so the engine could in principle have been fitted to that shape. `decline_reason` opens on `open_to_transfer is False`, and the engine handles it without knowing the difference — it re-evaluates predicates each turn and flips `NOT_APPLICABLE` in whichever direction they moved.
 
 Adding the second workflow immediately found a real engine bug (see "A slot can be opened and filled in the same turn" under design decisions), which is the honest argument for doing it: a platform with one tenant is an assertion, not a fact.
 
@@ -148,7 +147,7 @@ A conversation runs in the language its `context["language"]` says, defaulting t
 Three things stay fixed regardless of language, and each is a deliberate choice:
 
 - **Slot values are normalised.** A date is an ISO date and a yes/no is a real boolean, whatever language it was said in — so `build_output` and every validator work unchanged.
-- **Free text keeps the employee's own words.** `support_details` from a Spanish conversation is stored in Spanish. Translating an employee's account of why they need an accommodation would put words in their mouth on a record about them.
+- **Free text keeps the employee's own words.** `support_details` from a Spanish conversation is stored in Spanish. Closed vocabularies are the exception, and normalise: `one_of` folds accents before matching, so "mañanas" and a transcription that lost the tilde both land on `morning`. Translating an employee's account of why they need an accommodation would put words in their mouth on a record about them.
 - **The summary is written in English.** The conversation is for the employee; the summary and the structured record are for an operations team triaging a queue, and a queue of summaries in mixed languages is not triageable. See `llm_providers/prompts.py::OPERATOR_LANGUAGE`.
 
 Adding a language is one entry in each workflow's `opening_messages` plus, for voice, one line in `voice/pipeline.py::_DEEPGRAM_LANGUAGES`. The greeting is the only string a human has to translate — everything else is instructed.
@@ -170,6 +169,38 @@ Each workflow declares typed **slots** (Pydantic fields with a validator and a b
 Slots stay **revisable** even after being filled (e.g. a delayed return date is just the `return_date` slot getting a second, later answer) — they only become permanently closed on `NOT_APPLICABLE` or `REFUSED`.
 
 `ConversationRunner.advance` (`engine/conversation.py`) is the single door both adapters go through: load state → run the turn → finalize if complete → save. The ordering inside it is deliberate and documented there, and it exists exactly once rather than once per transport.
+
+### Data validation
+
+Every slot carries a validator. The engine never inspects a slot's name or guesses at a type — `SlotDefinition.validate_value` is a callable that returns a cleaned value or raises, and `workflows/common.py` holds the ones these two workflows share. A workflow is free to declare a slot whose validator rejects everything they accept; `engine/` neither knows nor cares.
+
+There are five kinds, and they exist separately because they catch different failures:
+
+| Kind | Helper | Used by | Catches |
+|---|---|---|---|
+| Yes/no coercion | `to_bool` | most slots | a whole answer arriving where a boolean belongs; `"sí"` |
+| Temporal window | `date_within(before, after)` | `return_date`, `earliest_available_date` | a wrong year — the one date failure that is otherwise well-formed |
+| Bounded number | `bounded_int(low, high)` | `weekly_hours`, `max_commute_minutes` | speech-to-text turning "forty" into 4014 |
+| Closed vocabulary | `one_of(choices, synonyms)` | `shift_preference`, `preferred_site` | a *plausible* wrong answer |
+| Format + normalise | `to_phone()` | `callback_number` | a dropped digit |
+
+The one worth dwelling on is **closed vocabulary**, because it is the only place a language model's mistake arrives looking exactly like a correct answer. A malformed date is obviously malformed. Ask a model which of four Barcelona sites someone picked and it will produce a real-sounding neighbourhood the company has no building in — and every layer downstream would accept it. Membership in a fixed list is the only check that fires. It also refuses to guess: an answer matching two options is rejected, not resolved to the first.
+
+**Validation has to be able to explain itself.** A slot that fails validation goes to `NEEDS_CLARIFICATION`, which is still open — so without a feedback path it renders in the next prompt identically to a slot nobody has asked about yet. The agent asks the same question in the same words, gets the same answer, and the slot is `DEFERRED` after three rounds of a loop it cannot win. So the rejection reason is written to `SlotState.last_error` and carried into both halves of the next turn (`TurnPlan.clarifications`), which is why every message passed to `ValidationFailure` is phrased to be said out loud. From a live run:
+
+> **user:** Gràcia would be perfect for me.
+> **agent:** I hear you — Gràcia would be ideal. Unfortunately we don't have anything opening up there at the moment, but Poblenou and Sants are both pretty close by. Would either of those work as a second choice?
+
+Three consequences follow from taking that seriously:
+
+- **Bounds are loose on purpose.** A validator is a contract with the *model*, not with the employee. Its job is to catch a hallucinated year or a misheard number, not to argue with someone about their own plans — the only thing on the far side of a rejection is the same question again. `max_attempts_per_slot` is what stops the loop, not a tight bound.
+- **A past date is a branch, not a rejection.** An employee who was due back last week and is still on the phone to an automated check-in is the most important call in the queue. `return_date` allows dates six months back so `return_delay_reason` can open on one, and the output distinguishes `overdue` (the date went by) from `delayed` (the date moved). Validation decides whether a value is *readable*; the branch decides what it *means*.
+- **Some things can be checked but must not be rejected.** `validate_value` sees one value, so it cannot know that a return date is a fortnight away while clearance is still missing, or that the site someone picked is the one they already work at. Those are combinations, they live in `build_output`, and they produce a `review_flags` list rather than an objection — arguing with a caller about them mid-call would be both useless and rude.
+
+Two things validation cannot do at all, and what is done instead:
+
+- **A value can be the right shape and still be wrong.** A phone number missing a digit fails a length check; one with two digits transposed passes everything and is simply somebody else's number. `SlotDefinition.readback` marks those slots, and the agent repeats the value back for confirmation — which is what every real phone system does, for this reason.
+- **Normalising makes the record and the transcript disagree.** "mornings if that's possible" is stored as `morning`. The `SLOT_FILLED` event carries both, so the admin's event log is the one place they can be compared.
 
 ### Two real UI adapters, one engine
 
@@ -290,10 +321,10 @@ Built here, and the reason the two are separable:
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
 
-# 85 tests. No DB, no network, no API key, no audio devices.
+# 141 tests. No DB, no network, no API key, no audio devices.
 pytest
 
-# All 106, including the two suites that need a real Postgres.
+# All 171, including the two suites that need a real Postgres.
 docker compose up -d db
 DJANGO_SETTINGS_MODULE=config.settings POSTGRES_HOST=localhost POSTGRES_PORT=5432 \
   pytest
@@ -304,6 +335,8 @@ DJANGO_SETTINGS_MODULE=config.settings POSTGRES_HOST=localhost POSTGRES_PORT=543
 No test makes a network call and none needs an API key: providers are injected directly (`tests/support/fake_llm.py`), and the OpenRouter adapter is tested against a mocked SDK boundary.
 
 Coverage highlights: the PRD's required conversation scenarios — happy path, delayed return, not medically cleared, refusal, topic change, ambiguous/incomplete answer, and simulated LLM failure (`tests/workflows/test_employee_return_branching.py`); an import-graph test enforcing the engine/business-logic boundary mechanically; a database concurrency test proving a double-submitted turn can't be applied twice, plus adapter-level tests proving that rejection surfaces as a re-render rather than a 500; and an end-to-end test proving `expected_return_date` is reachable through the real `/chat/new/` entry point.
+
+Validation gets two suites, because the validators and the feedback path are one feature and fail as one. `tests/workflows/test_validators.py` covers each helper in isolation, including the rejection *messages* — they are read aloud by the agent, so a message that only makes sense to a programmer is a bug. `tests/engine/test_validation_feedback.py` covers the round trip, and its last test is the one that matters: it asserts on what the model was actually handed, not on engine state. A scripted fake returns whatever it was scripted with regardless of what it was asked, which is precisely how a slot could be re-asked identically three times behind a green suite.
 
 `tests/workflows/test_internal_mobility.py` runs the second workflow through the unchanged engine — branch predicates opening in both directions, a two-level branch chain, a decline reversed four turns later, and an output derivation with nothing in common with the first workflow's. `tests/engine/` covers the cascade it exposed: a slot opened by one extraction being filled by another in the same turn, in either extraction order.
 
@@ -320,6 +353,8 @@ Deferred deliberately, each for a stated reason rather than by omission:
 - **An eval harness over the workflows.** The most valuable missing piece, and the honest answer to "which model should this run on." Model choice is currently a config value picked by judgement; it should be picked by measurement. The substrate already exists — `ConversationEvent` records every slot transition, so a run is scoreable without a human reading transcripts. The shape: a set of fixed transcripts per workflow (the same scenarios the branching tests cover — clean answers, multi-slot answers, revisions, refusals, ambiguity), replayed against each candidate model N times, scored on slot-level extraction accuracy, `answered_without_value` rate, `LLMFailure` rate, turns-to-completion, and cost/latency per conversation. That turns `OPENROUTER_MODEL` from a guess into a ranked decision, catches prompt regressions that unit tests structurally cannot, and is the only way to know whether a cheap fast model is *good enough* for the voice path — where latency matters most and a large model costs the most. It also generalises: every workflow added to the platform gets scored by the same harness.
 - **A typed context model per workflow.** The clearest remaining rough edge, and the one the second workflow exposed. `ConversationState.context` is an untyped dict validated by nothing, yet it feeds the opening message — so a missing `employee_name` is a `KeyError` at conversation start rather than a validation error at seed time. Worse, four places now encode per-workflow knowledge of what belongs in it: `SEED_CONTEXT_PARAMS` and `DEMO_SEEDS` in `chat/views.py`, and an `if workflow.name == ...` in both `seed_demo_conversation` and `voice/bot.py`. A `context_model: type[BaseModel]` on `WorkflowDefinition` would fix all of it at once — seed entry points could build context generically by introspecting the model's fields, bad input would fail loudly at the boundary, and adding a workflow would stop requiring edits in four unrelated files. Deferred because it changes a platform type and the current version is honest about its limits, not because it's hard.
 - **Language detection that does not cost a turn on voice.** Switching works on both surfaces, but the mechanisms are not equally sharp. Extraction runs concurrently with the streaming reply, so the *stored* language lands one turn late; the reply itself is already correct because the prompt tells the model to follow the user, which hides the lag on text. On voice there is a second, real gap: Deepgram in `multi` mode transcribes both languages but the engine only learns of a switch through the extraction call, so a caller who switches gets one turn where speech-to-text is right and the persisted state is stale. Deepgram returns a detected language per utterance; feeding that straight into `context` would close it without waiting for the model. Deferred because the current behaviour is correct, just one turn slower than it needs to be.
+- **A validator that can see the rest of the conversation.** `validate_value` takes one value, so checks spanning two slots — a return date a fortnight out with clearance still missing, a preferred site that is the one the employee already works at — currently land in `build_output` as `review_flags`. That is the right *behaviour* (flag, don't reject: none of these are the employee being wrong) but the wrong *place*, since it means the check runs once at the end rather than as soon as the contradiction exists. An optional `validate_against_state` hook on `SlotDefinition` would let a workflow raise the flag on the turn it becomes true, and let the agent mention it while the person is still on the phone. Deferred because it changes a platform type for a gain that is real but small.
+- **The site list should come from data, not a module constant.** `workflows/internal_mobility/sites.py` hardcodes four Barcelona sites, which is fine for a fixed demo and wrong for a company that opens a fifth. It wants to be a table, with `one_of` built from a query at conversation start rather than at import — which is the same argument as the typed context model above, arriving from a different direction.
 - **A third workflow with a different shape.** The two that exist are both "ask a person some questions and record the answers." Something genuinely different — a workflow where an earlier answer determines whether a later question is *legal* rather than merely relevant — would be the real test of whether the slot machine generalises, and is the case where the README's own argument says a node graph would win.
 - **Streaming the reply into the chat page.** The seam already exists: `ConversationRunner.advance` takes an `on_reply_chunk` callback, which voice uses to push tokens into TTS. Chat passes `None` and waits for the finished text. Wiring it to SSE would show text arriving word by word instead of a typing indicator — presentation work on an interface that is already there.
 - **Retention, deletion and access control.** The largest deliberate gap, and the one most specific to this domain: this system stores medical clearance status against named employees, which is **GDPR Article 9 special-category data**. Three things are missing. (1) `/chat/<uuid>/` is unauthenticated — an unguessable URL is not access control, and production needs signed short-lived links for employees and SSO with role-based access for HR. (2) Nothing expires. The structured record plausibly lives as long as the employment relationship, but the *transcript* — where free-text disclosure actually lands — should not; the shape is an `expires_at` column plus a job that redacts transcripts and free-text slot values while keeping the aggregate record, and a `redacted_at` marker so removal is visible rather than indistinguishable from never having collected it. (3) Transcripts reach OpenRouter and audio reaches Deepgram/ElevenLabs, each a processor needing a DPA and a no-retention setting — a procurement decision as much as a technical one, and harder because OpenRouter routes across upstream providers. None of this is hard to build; all of it needs decisions from a customer's legal team rather than from a take-home.
