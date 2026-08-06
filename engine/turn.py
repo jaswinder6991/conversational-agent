@@ -224,7 +224,9 @@ class TurnEngine:
         except Exception as exc:
             # Survivable, unlike a failed reply: the user already heard an
             # answer, the slots just don't advance and get asked again.
-            outcome = self.apply_extractions(plan, workflow, [], reply)
+            outcome = self.apply_extractions(
+                plan, workflow, [], reply, extraction_failed=True
+            )
             outcome.events.append(
                 self._event(
                     plan.state,
@@ -296,6 +298,7 @@ class TurnEngine:
         workflow: WorkflowDefinition,
         extractions: SlotExtractions | list[SlotExtraction],
         agent_message: str,
+        extraction_failed: bool = False,
     ) -> TurnOutcome:
         """Step 2 of a turn: fold what the model extracted back into state.
 
@@ -372,11 +375,27 @@ class TurnEngine:
         # Progress is anything the record did not already know. A turn that
         # only produced a rejection or a clarification counts as no progress:
         # the employee said something, but nothing was learned from it.
-        progressed = any(
-            event.event_type in (EventType.SLOT_FILLED, EventType.SLOT_REFUSED)
-            for event in events
-        )
-        state.turns_without_progress = 0 if progressed else state.turns_without_progress + 1
+        #
+        # A turn whose extraction call never completed is not counted at all.
+        # The stall counter exists to detect an employee who is not going to
+        # answer, and an outage on our side is not evidence about them — a
+        # rate limit, an expired key or an exhausted account would otherwise
+        # look exactly like a stalled conversation and defer every slot at
+        # once, turning a temporary failure into a permanently thin record.
+        if not extraction_failed:
+            progressed = any(
+                event.event_type in (EventType.SLOT_FILLED, EventType.SLOT_REFUSED)
+                for event in events
+            )
+            state.turns_without_progress = (
+                0 if progressed else state.turns_without_progress + 1
+            )
+        else:
+            # Same reasoning for the per-slot ceiling, which `plan_turn` already
+            # ticked before anyone could know the call would fail. Give the turn
+            # back, so an outage cannot spend a slot's patience on our behalf.
+            for name in state.open_slot_names():
+                state.slots[name].turns_open = max(0, state.slots[name].turns_open - 1)
 
         if not state.open_slot_names() and not self._pending_confirmation(state, workflow):
             return self._complete(state, events, agent_message=agent_message)

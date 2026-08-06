@@ -560,3 +560,37 @@ async def test_progress_resets_the_stall_counter(workflow, initial_state):
     assert state.turns_without_progress == 1
     assert outcome.is_complete is False
     assert state.slots["medical_clearance"].status == SlotStatus.OPEN
+
+
+async def test_an_extraction_outage_does_not_count_as_the_employee_stalling(
+    workflow, initial_state
+):
+    """An exhausted API account deferred every slot in a three-turn
+    conversation and filed it as complete.
+
+    The stall counter is evidence about the *employee* — that they are not
+    going to answer what is being asked. A failure on our side is evidence
+    about us, and counting it turned a temporary outage into a permanently
+    thin record, which is the one thing a record must never be. Failed turns
+    are not counted, and the per-slot ceiling is given back too, since
+    `plan_turn` ticks it before anyone knows the call will fail."""
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(agent_message="Right.", extraction_error=LLMFailure("402 out of credits")),
+            TurnScript(agent_message="Right.", extraction_error=LLMFailure("402 out of credits")),
+            TurnScript(agent_message="Right.", extraction_error=LLMFailure("402 out of credits")),
+            TurnScript(agent_message="Right.", extraction_error=LLMFailure("402 out of credits")),
+        ]
+    )
+    engine = make_engine(fake)
+
+    state = initial_state
+    for _ in range(4):
+        outcome = await engine.handle_turn(state, workflow, TRANSCRIPT_SEED + [msg("user", "yes")])
+        state = outcome.new_state
+
+    assert state.turns_without_progress == 0
+    assert outcome.is_complete is False
+    assert not [e for e in outcome.events if e.event_type == EventType.SLOT_DEFERRED]
+    assert state.slots["return_date"].status == SlotStatus.OPEN
+    assert state.slots["return_date"].turns_open == 0
