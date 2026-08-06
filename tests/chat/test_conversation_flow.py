@@ -17,9 +17,9 @@ EXPECTED_RETURN = (date.today() + timedelta(days=21)).isoformat()
 REVISED_RETURN = (date.today() + timedelta(days=35)).isoformat()
 
 # One answer per open slot, in workflow declaration order. The conditional slots
-# (return_delay_reason, accommodation_details, weekly_hours, callback_number)
-# never open on this path, so they get no answer.
-HAPPY_PATH = ["yes", EXPECTED_RETURN, "yes", "no", "morning", "no"]
+# (return_delay_reason, accommodation_details, callback_number) never open on
+# this path, so they get no answer.
+HAPPY_PATH = ["yes", EXPECTED_RETURN, "yes", "no", "40", "morning", "no"]
 
 
 def _start(client: Client, employee_name="David") -> Conversation:
@@ -55,7 +55,7 @@ def test_expected_return_date_is_reachable_and_produces_delayed_status(client):
     conv_url = reverse("chat:conversation", args=[row.id])
     # The revised, later date opens return_delay_reason, so a delayed return
     # costs one extra answer: the reason.
-    for answer in ["yes", REVISED_RETURN, "physio pushed it back", "yes", "no", "morning", "no"]:
+    for answer in ["yes", REVISED_RETURN, "physio pushed it back", "yes", "no", "40", "morning", "no"]:
         row.refresh_from_db()
         client.post(conv_url, {"message": answer, "turn_index": row.turn_index})
 

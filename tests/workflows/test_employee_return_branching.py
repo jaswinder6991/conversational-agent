@@ -41,6 +41,7 @@ async def test_happy_path_all_slots_filled_in_one_turn(workflow, initial_state):
                     _answer("return_date", SCHEDULED_RETURN),
                     _answer("medical_clearance", True),
                     _answer("accommodation_needed", False),
+                    _answer("weekly_hours", 40),
                     _answer("shift_preference", "morning"),
                     _answer("manager_callback_requested", False),
                 ])
@@ -60,12 +61,13 @@ async def test_happy_path_all_slots_filled_in_one_turn(workflow, initial_state):
         "return_date",
         "medical_clearance",
         "accommodation_needed",
+        "weekly_hours",
         "shift_preference",
         "manager_callback_requested",
     }
-    # The three conditional slots never opened, so the record says nothing
+    # The two conditional slots never opened, so the record says nothing
     # about them rather than saying no.
-    for conditional in ("return_delay_reason", "weekly_hours", "callback_number"):
+    for conditional in ("return_delay_reason", "callback_number"):
         assert outcome.new_state.slots[conditional].status == SlotStatus.NOT_APPLICABLE, conditional
     assert outcome.new_state.slots["accommodation_details"].status == SlotStatus.NOT_APPLICABLE
 
@@ -78,7 +80,7 @@ async def test_happy_path_all_slots_filled_in_one_turn(workflow, initial_state):
     assert output["accommodation_details"] is None
     assert output["manager_follow_up"] is False
     assert output["shift_preference"] == "morning"
-    assert output["weekly_hours"] is None
+    assert output["weekly_hours"] == 40
     assert output["callback_number"] is None
     assert output["review_flags"] == []
     assert output["sentiment"] == "positive"
@@ -99,6 +101,7 @@ async def test_delayed_return_is_a_re_fill_not_a_new_slot(workflow, initial_stat
                 ]),
             TurnScript(agent_message="Understood, noted the new date. Anything behind the delay?", extractions=[
                     _answer("return_date", REVISED_RETURN),
+                    _answer("weekly_hours", 40),
                     _answer("shift_preference", "morning"),
                     _answer("manager_callback_requested", False),
                 ]),
@@ -152,6 +155,7 @@ async def test_not_medically_cleared_flags_manager_follow_up_regardless_of_callb
                     _answer("return_date", SCHEDULED_RETURN),
                     _answer("medical_clearance", False),
                     _answer("accommodation_needed", False),
+                    _answer("weekly_hours", 40),
                     _answer("shift_preference", "morning"),
                     _answer("manager_callback_requested", False),
                 ])
@@ -210,6 +214,7 @@ async def test_topic_change_re_asks_instead_of_dropping_the_slot(workflow, initi
                     _unresolved("return_date"),
                     _answer("medical_clearance", True),
                     _answer("accommodation_needed", False),
+                    _answer("weekly_hours", 40),
                     _answer("shift_preference", "morning"),
                     _answer("manager_callback_requested", False),
                 ],
@@ -240,6 +245,7 @@ async def test_ambiguous_answer_defers_after_max_attempts(workflow, initial_stat
                     _unresolved("return_date"),
                     _answer("medical_clearance", True),
                     _answer("accommodation_needed", False),
+                    _answer("weekly_hours", 40),
                     _answer("shift_preference", "morning"),
                     _answer("manager_callback_requested", False),
                 ]),
@@ -286,7 +292,7 @@ async def test_open_slots_are_ordered_by_workflow_declaration_not_dict_order(wor
     engine = make_engine(fake)
     await engine.handle_turn(initial_state, workflow, TRANSCRIPT_SEED + [msg("user", "hi")])
 
-    conditional = {"return_delay_reason", "accommodation_details", "weekly_hours", "callback_number"}
+    conditional = {"return_delay_reason", "accommodation_details", "callback_number"}
     expected_order = [s.name for s in workflow.slots if s.name not in conditional]
     actual_order = fake.calls[0]["open_slots"]
     assert actual_order == expected_order
@@ -308,6 +314,7 @@ async def test_deferred_accommodation_is_unknown_not_a_false_no(workflow, initia
                     _answer("return_date", SCHEDULED_RETURN),
                     _answer("medical_clearance", True),
                     _unresolved("accommodation_needed"),
+                    _answer("weekly_hours", 40),
                     _answer("shift_preference", "morning"),
                     _answer("manager_callback_requested", False),
                 ]),
@@ -338,6 +345,7 @@ async def test_deferred_medical_clearance_is_unknown_and_flags_follow_up(workflo
                     _answer("return_date", SCHEDULED_RETURN),
                     _unresolved("medical_clearance"),
                     _answer("accommodation_needed", False),
+                    _answer("weekly_hours", 40),
                     _answer("shift_preference", "morning"),
                     _answer("manager_callback_requested", False),
                 ]),
@@ -364,6 +372,7 @@ async def test_llm_failure_recovers_on_next_turn(workflow, initial_state):
                     _answer("return_date", SCHEDULED_RETURN),
                     _answer("medical_clearance", True),
                     _answer("accommodation_needed", False),
+                    _answer("weekly_hours", 40),
                     _answer("shift_preference", "morning"),
                     _answer("manager_callback_requested", False),
                 ]),
@@ -376,7 +385,7 @@ async def test_llm_failure_recovers_on_next_turn(workflow, initial_state):
     event_types = [e.event_type for e in outcome1.events]
     assert EventType.LLM_ERROR in event_types
     assert EventType.LLM_RETRY in event_types
-    conditional = {"return_delay_reason", "accommodation_details", "weekly_hours", "callback_number"}
+    conditional = {"return_delay_reason", "accommodation_details", "callback_number"}
     assert all(
         s.status == SlotStatus.OPEN
         for name, s in outcome1.new_state.slots.items()

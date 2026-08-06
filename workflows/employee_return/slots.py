@@ -114,12 +114,13 @@ WEEKLY_HOURS = SlotDefinition(
         "as a whole number. Full time here is 40. Someone returning on reduced hours "
         "usually says a number directly ('about twenty to start')."
     ),
-    # Hangs off the accommodation branch rather than being asked of everyone:
-    # reduced hours *is* the commonest accommodation, so this is a natural
-    # follow-up to a yes and an intrusive question after a no. It also gives
-    # `accommodation_needed` a second child, which is the branch shape the rest
-    # of this workflow does not have.
-    is_relevant=_accommodation_details_relevant,
+    # Asked of everyone. This used to hang off the accommodation branch, on the
+    # reasoning that reduced hours is itself the commonest accommodation — but
+    # that made the answer reachable only through a yes to a different question.
+    # Someone who needs no adjustment to the work can still be coming back three
+    # days a week, and under the old shape there was no way for them to say so:
+    # the slot was NOT_APPLICABLE, so neither the agent nor extraction could
+    # reach it, and the field stayed null in a record that looked complete.
     validate_value=bounded_int(1, 40, unit="hours"),
 )
 

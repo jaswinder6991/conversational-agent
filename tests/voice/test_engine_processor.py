@@ -165,7 +165,7 @@ async def test_completed_conversation_ends_the_call(processor, pushed, store, wo
     # never open. The date is relative because `return_date` is validated
     # against a window around today.
     return_date = (date.today() + timedelta(days=15)).isoformat()
-    for answer in ["yes", return_date, "yes", "no", "morning", "no"]:
+    for answer in ["yes", return_date, "yes", "no", "40", "morning", "no"]:
         state = await store.load_state(conversation_id)
         if state.is_complete:
             break

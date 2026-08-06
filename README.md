@@ -144,8 +144,8 @@ Both workflows use the same engine, which is stateless and unaware of either.
 | | `employee_return_v1` | `internal_mobility_v1` |
 |---|---|---|
 | Purpose | Check-in before returning from extended leave | Gauge interest in moving to another site in the same city |
-| Slots | 10 (7 on the median path) | 7 |
-| Branching | `accommodation_details` and `weekly_hours` open when their parent is True; `return_delay_reason` opens on a value, not a yes/no | `decline_reason` opens when its parent is False; `support_details` is a two-level chain |
+| Slots | 10 (8 on the median path) | 7 |
+| Branching | `accommodation_details` opens when its parent is True; `return_delay_reason` opens on a value, not a yes/no | `decline_reason` opens when its parent is False; `support_details` is a two-level chain |
 | Derived output | `return_status` from a date comparison; `manager_follow_up` flags anything unresolved | `mobility_status` three-way; `recruiter_follow_up` narrower, since a decline with a reason needs no human |
 
 ### Data validation
