@@ -66,12 +66,7 @@ def to_date(value: Any) -> date:
     raise ValidationFailure(f"expected a date, got {value!r}")
 
 
-def date_within(
-    days_before: int = 0,
-    days_after: int = 365,
-    *,
-    today: Callable[[], date] = date.today,
-) -> Callable[[Any], date]:
+def date_within(days_before: int = 0, days_after: int = 365) -> Callable[[Any], date]:
     """A date, bounded to a window around today.
 
     Bounds are deliberately loose. A validator is a contract with the *model*,
@@ -85,13 +80,11 @@ def date_within(
     meaningful rather than wrong — an employee whose return date has already
     gone by — allow it here and branch on it with `is_relevant`, rather than
     rejecting an answer that is the most informative thing they could have
-    said.
-
-    `today` is injectable so tests don't drift when the clock does."""
+    said."""
 
     def validate(value: Any) -> date:
         parsed = to_date(value)
-        now = today()
+        now = date.today()
         earliest = now - timedelta(days=days_before)
         latest = now + timedelta(days=days_after)
         if parsed < earliest:

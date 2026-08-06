@@ -189,3 +189,89 @@ def test_no_readback_instruction_when_no_slot_asks_for_one(workflow):
     no_readback = [slot for slot in workflow.slots if not slot.readback]
     prompt = build_reply_system_prompt(workflow, no_readback)
     assert "repeat it back" not in prompt
+
+
+# --- Readback needs a turn of its own --------------------------------------------
+
+
+async def test_a_readback_slot_does_not_end_the_call_on_the_turn_it_fills(workflow, state):
+    """Otherwise the agent asks "is that correct?" and hangs up.
+
+    The readback slot is usually the last one asked, so the turn that records
+    it is also the turn every slot becomes filled — and `_complete` uses the
+    agent's message as the closing line. A prompt instruction with no state
+    behind it makes that the likely path, not a rare one."""
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(
+                agent_message="Let me read that back — is that right?",
+                extractions=[_answer("count", 3), _answer("secret", "abc")],
+            ),
+            TurnScript(agent_message="Perfect, thanks — that's everything.", extractions=[]),
+        ]
+    )
+    engine = TurnEngine(llm=fake)
+
+    first = await engine.handle_turn(state, workflow, _said("three, abc"))
+    assert first.new_state.slots["secret"].status == SlotStatus.FILLED
+    assert first.new_state.slots["secret"].confirmed is False
+    assert first.is_complete is False
+
+    second = await engine.handle_turn(first.new_state, workflow, _said("yes that's right"))
+    assert second.new_state.slots["secret"].confirmed is True
+    assert second.is_complete is True
+    assert second.agent_message == "Perfect, thanks — that's everything."
+
+
+async def test_the_confirmation_turn_tells_the_model_what_to_read_back(workflow, state):
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(agent_message="ok", extractions=[_answer("count", 3), _answer("secret", "abc")]),
+            TurnScript(agent_message="ok", extractions=[]),
+        ]
+    )
+    engine = TurnEngine(llm=fake)
+    first = await engine.handle_turn(state, workflow, _said("three, abc"))
+    await engine.handle_turn(first.new_state, workflow, _said("yes"))
+
+    for call in fake.calls[2:]:
+        assert call["pending_confirmation"] == {"secret": "abc"}
+        # The slot is FILLED, so it is only in open_slots because the
+        # confirmation put it there — the prompt needs something to talk about.
+        assert "secret" in call["open_slots"]
+
+
+async def test_correcting_a_read_back_value_asks_for_confirmation_again(workflow, state):
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(agent_message="ok", extractions=[_answer("count", 3), _answer("secret", "abc")]),
+            TurnScript(agent_message="ok", extractions=[_answer("secret", "abd")]),
+            TurnScript(agent_message="ok", extractions=[]),
+        ]
+    )
+    engine = TurnEngine(llm=fake)
+    first = await engine.handle_turn(state, workflow, _said("three, abc"))
+    second = await engine.handle_turn(first.new_state, workflow, _said("no, abd"))
+
+    assert second.new_state.slots["secret"].confirmed is False
+    assert second.is_complete is False
+
+    third = await engine.handle_turn(second.new_state, workflow, _said("yes"))
+    assert third.is_complete is True
+
+
+async def test_re_reporting_the_same_value_does_not_keep_the_call_alive(workflow, state):
+    """A model that echoes an unchanged value every turn would otherwise hold
+    the conversation open forever."""
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(agent_message="ok", extractions=[_answer("count", 3), _answer("secret", "abc")]),
+            TurnScript(agent_message="ok", extractions=[_answer("secret", "abc")]),
+        ]
+    )
+    engine = TurnEngine(llm=fake)
+    first = await engine.handle_turn(state, workflow, _said("three, abc"))
+    second = await engine.handle_turn(first.new_state, workflow, _said("yes, abc"))
+
+    assert second.new_state.slots["secret"].confirmed is True
+    assert second.is_complete is True

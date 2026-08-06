@@ -50,7 +50,7 @@ def test_every_workflow_language_pair_has_a_link_on_both_surfaces(client):
 
 def test_every_demo_link_actually_starts_a_conversation(client):
     """The failure this exists for: `internal_mobility_v1`'s opening message
-    interpolates `current_location` and `new_location`, so a link that omits
+    interpolates `city` and `current_site`, so a link that omits
     them raises KeyError before the conversation exists. A reviewer clicking a
     button on the front page and getting a 500 is the worst first impression
     available, and nothing else in the suite covers these URLs."""
@@ -65,7 +65,7 @@ def test_every_demo_link_actually_starts_a_conversation(client):
         greeting = row.messages.first()
         assert greeting.role == "agent"
         # A KeyError would have raised, but an unsubstituted placeholder would
-        # not — it would just render "{new_location}" at the employee.
+        # not — it would just render "{current_site}" at the employee.
         assert "{" not in greeting.content
 
 

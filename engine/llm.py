@@ -35,6 +35,7 @@ class LLMProvider(Protocol):
         open_slots: list[SlotDefinition],
         known_slots: list[KnownSlot],
         clarifications: dict[str, str] | None = None,
+        pending_confirmation: dict[str, str] | None = None,
         workflow: WorkflowDefinition,
         language: str = DEFAULT_LANGUAGE,
     ) -> AsyncIterator[str]:
@@ -46,7 +47,9 @@ class LLMProvider(Protocol):
         normalised the same way regardless.
 
         `clarifications` maps an open slot to why its last answer was rejected.
-        It is what turns a re-ask into an explanation."""
+        It is what turns a re-ask into an explanation. `pending_confirmation`
+        maps a `readback` slot to a value the agent has recorded but not yet
+        confirmed out loud."""
         ...
 
     async def extract_slots(
@@ -56,6 +59,7 @@ class LLMProvider(Protocol):
         open_slots: list[SlotDefinition],
         known_slots: list[KnownSlot],
         clarifications: dict[str, str] | None = None,
+        pending_confirmation: dict[str, str] | None = None,
         workflow: WorkflowDefinition,
         language: str = DEFAULT_LANGUAGE,
     ) -> SlotExtractions:

@@ -82,3 +82,20 @@ def test_append_final_synthesis_stores_structured_output():
     assert row.conversation_summary == "All good."
     assert row.sentiment == "positive"
     assert row.completed_at is not None
+
+
+def test_an_unconfirmed_readback_survives_a_round_trip():
+    """The failure this exists for: the confirmation flag first lived on
+    `ConversationState`, which the store does not serialise — so it was correct
+    in memory, lost on save, and the conversation completed on the very turn
+    the agent asked "is that correct?". `SlotState` goes into the `slots` JSONB
+    column, which is why it lives there instead."""
+    store = DjangoPersistenceStore()
+    state = _fresh_state()
+    state.slots["return_date"].confirmed = False
+    state.slots["return_date"].last_error = "that date has already gone past"
+    async_to_sync(store.create_conversation)(state, Message(role="agent", content="Hi David!"))
+
+    loaded = async_to_sync(store.load_state)(state.conversation_id)
+    assert loaded.slots["return_date"].confirmed is False
+    assert loaded.slots["return_date"].last_error == "that date has already gone past"

@@ -35,9 +35,25 @@ def _open_slots_block(
     return "\n".join(lines)
 
 
-def _readback_block(open_slots: list[SlotDefinition]) -> str:
+def _readback_block(
+    open_slots: list[SlotDefinition], pending_confirmation: dict[str, str] | None = None
+) -> str:
     """Slots where being able to prove the shape is right isn't the same as
-    being able to prove the value is. See `SlotDefinition.readback`."""
+    being able to prove the value is. See `SlotDefinition.readback`.
+
+    A value already recorded and still unconfirmed gets a stronger instruction
+    than one not yet given: the engine is holding the conversation open for
+    exactly this, so the reply has to actually do it."""
+    pending = pending_confirmation or {}
+    if pending:
+        return "\n\n" + " ".join(
+            f"You have recorded {name} as {value!r} and have not confirmed it yet. "
+            "Read it back to the user now, the way a person reads a number aloud — "
+            "in small groups, not as one run of digits — and ask them to confirm it. "
+            "Do nothing else this turn."
+            for name, value in pending.items()
+        )
+
     names = [slot.name for slot in open_slots if slot.readback]
     if not names:
         return ""
@@ -110,6 +126,7 @@ def build_reply_system_prompt(
     today: date | None = None,
     language: str = "en",
     clarifications: dict[str, str] | None = None,
+    pending_confirmation: dict[str, str] | None = None,
 ) -> str:
     """Prompt for the *spoken* half of a turn. Says nothing about tools or
     schemas — this call streams plain prose straight into TTS, and any mention
@@ -125,7 +142,7 @@ def build_reply_system_prompt(
         "You still need to find out:\n"
         f"{_open_slots_block(open_slots, clarifications)}"
         f"{known_section}"
-        f"{_readback_block(open_slots)}\n\n"
+        f"{_readback_block(open_slots, pending_confirmation)}\n\n"
         "Reply with your next spoken turn only — one or two short, warm, natural "
         "sentences. This is read aloud, so use no markdown, no bullet points, no "
         "lists and no headings. Ask about at most two of the outstanding items at "
@@ -142,6 +159,7 @@ def build_extraction_system_prompt(
     today: date | None = None,
     language: str = "en",
     clarifications: dict[str, str] | None = None,
+    pending_confirmation: dict[str, str] | None = None,
 ) -> str:
     """Prompt for the *structured* half of a turn. Runs off the critical path
     against the same transcript, and is the only call that emits a tool call."""

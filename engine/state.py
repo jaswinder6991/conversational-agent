@@ -35,6 +35,26 @@ class SlotState(BaseModel):
     Cleared when the slot fills, so a value that eventually landed leaves no
     stale complaint behind for the model to apologise about."""
 
+    confirmed: bool = True
+    """Whether the agent has read this value back and been told it is right.
+
+    Only meaningful on a slot with `SlotDefinition.readback`; every other slot
+    stays trivially confirmed. Filling a readback slot with a new value clears
+    it, and a conversation with an unconfirmed value is not finished no matter
+    how few slots are open.
+
+    Without a flag the readback is a prompt instruction with nothing behind it,
+    and the model performs it whenever it likes — including on the turn that
+    fills the last slot, which is also the turn the conversation ends. The
+    agent asks "is that correct?" and hangs up. Since the slot that reads back
+    is usually the last one asked, that is the likely path rather than a rare
+    one.
+
+    It lives here rather than on `ConversationState` because `SlotState` is
+    serialised into the `slots` JSONB column and so round-trips for free; a
+    field on the conversation would need a column and a migration to survive
+    the next request."""
+
 
 class Message(BaseModel):
     role: Literal["agent", "user", "system"]

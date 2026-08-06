@@ -92,10 +92,14 @@ class ScriptedFakeLLMProvider:
         open_slots: list[SlotDefinition],
         known_slots: list[KnownSlot] | None = None,
         clarifications: dict[str, str] | None = None,
+        pending_confirmation: dict[str, str] | None = None,
         workflow: WorkflowDefinition,
         language: str = "en",
     ) -> AsyncIterator[str]:
-        self._record("stream_reply", transcript, open_slots, known_slots, language, clarifications)
+        self._record(
+            "stream_reply", transcript, open_slots, known_slots, language, clarifications,
+            pending_confirmation,
+        )
         turn = self._turn_for("stream_reply", transcript, open_slots)
         if turn.reply_error is not None:
             raise turn.reply_error
@@ -110,10 +114,14 @@ class ScriptedFakeLLMProvider:
         open_slots: list[SlotDefinition],
         known_slots: list[KnownSlot] | None = None,
         clarifications: dict[str, str] | None = None,
+        pending_confirmation: dict[str, str] | None = None,
         workflow: WorkflowDefinition,
         language: str = "en",
     ) -> SlotExtractions:
-        self._record("extract_slots", transcript, open_slots, known_slots, language, clarifications)
+        self._record(
+            "extract_slots", transcript, open_slots, known_slots, language, clarifications,
+            pending_confirmation,
+        )
         turn = self._turn_for("extract_slots", transcript, open_slots)
         if turn.extraction_error is not None:
             raise turn.extraction_error
@@ -133,7 +141,14 @@ class ScriptedFakeLLMProvider:
         return self._final_synthesis
 
     def _record(
-        self, method, transcript, open_slots, known_slots, language="en", clarifications=None
+        self,
+        method,
+        transcript,
+        open_slots,
+        known_slots,
+        language="en",
+        clarifications=None,
+        pending_confirmation=None,
     ) -> None:
         self.calls.append(
             {
@@ -148,6 +163,7 @@ class ScriptedFakeLLMProvider:
                 # handed — which is exactly the gap that let the original bug
                 # sit behind green tests.
                 "clarifications": dict(clarifications or {}),
+                "pending_confirmation": dict(pending_confirmation or {}),
             }
         )
 

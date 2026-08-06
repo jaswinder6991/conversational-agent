@@ -52,6 +52,12 @@ class TurnPlan(BaseModel):
     Carried on the plan rather than read off `state` inside the prompt builders
     so that prompts stay a pure function of their arguments."""
 
+    pending_confirmation: dict[str, str] = Field(default_factory=dict)
+    """Slot name -> the recorded value the agent still has to read back.
+
+    At most one entry. It keeps a turn alive that would otherwise have nothing
+    open — see `ConversationState.awaiting_confirmation`."""
+
     events: list[ConversationEvent] = Field(default_factory=list)
     is_complete: bool = False
     """True when there was nothing left to ask — the caller must not call the
@@ -112,6 +118,7 @@ class TurnEngine:
                 open_slots=plan.open_slots,
                 known_slots=plan.known_slots,
                 clarifications=plan.clarifications,
+                pending_confirmation=plan.pending_confirmation,
                 workflow=workflow,
                 language=language,
             )
@@ -124,6 +131,7 @@ class TurnEngine:
                 open_slots=plan.open_slots,
                 known_slots=plan.known_slots,
                 clarifications=plan.clarifications,
+                pending_confirmation=plan.pending_confirmation,
                 workflow=workflow,
                 language=language,
             ):
@@ -166,8 +174,17 @@ class TurnEngine:
         # state.slots dict order, which is NOT guaranteed to survive a round
         # trip through a JSONB column (Postgres reorders object keys).
         open_slots = self._open_slots_in_declared_order(state, workflow)
-        if not open_slots:
+        pending = self._pending_confirmation(state, workflow)
+        if not open_slots and not pending:
             return TurnPlan(state=state, events=events, is_complete=True)
+
+        slot_map = workflow.slot_map()
+        for name in pending:
+            # Already FILLED, so it is not "open" in the usual sense — but the
+            # prompt is built from open_slots, and a turn whose only business is
+            # confirming a value needs that value in front of the model.
+            if name in slot_map and slot_map[name] not in open_slots:
+                open_slots = open_slots + [slot_map[name]]
 
         state.turn_index += 1
         return TurnPlan(
@@ -179,6 +196,7 @@ class TurnEngine:
                 for slot_def in open_slots
                 if state.slots[slot_def.name].last_error
             },
+            pending_confirmation=pending,
             events=events,
         )
 
@@ -207,6 +225,14 @@ class TurnEngine:
         slot_defs = workflow.slot_map()
         events = list(plan.events)
 
+        # The user has now had a turn to respond to whatever was read back, so
+        # any outstanding confirmation is discharged. `_apply_extraction` opens
+        # a new one if this turn changed a readback slot's value — which is what
+        # a correction looks like, and it deserves another readback.
+        for slot_def in workflow.slots:
+            if slot_def.readback:
+                state.slots[slot_def.name].confirmed = True
+
         if reported_language:
             events.extend(self._apply_language(state, reported_language))
 
@@ -223,7 +249,7 @@ class TurnEngine:
 
         # Applied to a fixpoint rather than in one pass, because an extraction
         # can *open* the slot another extraction in the same batch belongs to.
-        # "No, and I'd rather not say why" answers `open_to_relocation` and
+        # "No, and I'd rather not say why" answers `open_to_transfer` and
         # refuses `decline_reason`, but `decline_reason` is NOT_APPLICABLE
         # until the first one lands — a single pass silently discards the
         # second half of what the user said. Same shape as "yes, I can't stand
@@ -254,7 +280,7 @@ class TurnEngine:
                 # conversation, or REFUSED) and are correctly dropped.
                 break
 
-        if not state.open_slot_names():
+        if not state.open_slot_names() and not self._pending_confirmation(state, workflow):
             return self._complete(state, events, agent_message=agent_message)
 
         return TurnOutcome(new_state=state, agent_message=agent_message, events=events)
@@ -315,6 +341,11 @@ class TurnEngine:
                 explanation=str(exc),
             )
 
+        # Only when it *changed*: a model that re-reports the same value every
+        # turn would otherwise keep the conversation alive indefinitely.
+        if slot_def.readback and slot_state.value != cleaned:
+            slot_state.confirmed = False
+
         slot_state.value = cleaned
         slot_state.status = SlotStatus.FILLED
         slot_state.attempts = 0
@@ -372,6 +403,23 @@ class TurnEngine:
             )
         return known
 
+    def _pending_confirmation(
+        self, state: ConversationState, workflow: WorkflowDefinition
+    ) -> dict[str, str]:
+        """The readback slot still awaiting a yes, if there is one.
+
+        Only ever a FILLED slot — a value that was rejected, refused or branched
+        away since being recorded has nothing left to confirm."""
+        for slot_def in workflow.slots:
+            if not slot_def.readback:
+                continue
+            slot_state = state.slots.get(slot_def.name)
+            if slot_state is None or slot_state.confirmed:
+                continue
+            if slot_state.status == SlotStatus.FILLED:
+                return {slot_def.name: str(slot_state.value)}
+        return {}
+
     def _open_slots_in_declared_order(
         self, state: ConversationState, workflow: WorkflowDefinition
     ) -> list[SlotDefinition]:
@@ -422,6 +470,11 @@ class TurnEngine:
                 events.append(self._event(state, EventType.SLOT_NOT_APPLICABLE, slot_def.name))
             elif relevant and slot_state.status == SlotStatus.NOT_APPLICABLE:
                 slot_state.status = SlotStatus.OPEN
+                # A slot can be rejected, closed by a branch, and reopened when
+                # the user changes their mind again — at which point a retained
+                # complaint is about a value they never re-said, and the agent
+                # would apologise for it.
+                slot_state.last_error = None
         return events
 
     def _complete(

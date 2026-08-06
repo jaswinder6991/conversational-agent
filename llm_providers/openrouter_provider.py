@@ -80,6 +80,7 @@ class OpenRouterLLMProvider:
         open_slots: list[SlotDefinition],
         known_slots: list[KnownSlot],
         clarifications: dict[str, str] | None = None,
+        pending_confirmation: dict[str, str] | None = None,
         workflow: WorkflowDefinition,
         language: str = DEFAULT_LANGUAGE,
     ) -> AsyncIterator[str]:
@@ -89,7 +90,12 @@ class OpenRouterLLMProvider:
         messages = messages_to_openai(
             transcript,
             build_reply_system_prompt(
-                workflow, open_slots, known_slots, language=language, clarifications=clarifications
+                workflow,
+                open_slots,
+                known_slots,
+                language=language,
+                clarifications=clarifications,
+                pending_confirmation=pending_confirmation,
             ),
         )
         try:
@@ -112,6 +118,7 @@ class OpenRouterLLMProvider:
         open_slots: list[SlotDefinition],
         known_slots: list[KnownSlot],
         clarifications: dict[str, str] | None = None,
+        pending_confirmation: dict[str, str] | None = None,
         workflow: WorkflowDefinition,
         language: str = DEFAULT_LANGUAGE,
     ) -> SlotExtractions:
@@ -121,7 +128,12 @@ class OpenRouterLLMProvider:
         messages = messages_to_openai(
             transcript,
             build_extraction_system_prompt(
-                workflow, open_slots, known_slots, language=language, clarifications=clarifications
+                workflow,
+                open_slots,
+                known_slots,
+                language=language,
+                clarifications=clarifications,
+                pending_confirmation=pending_confirmation,
             ),
         )
         arguments = await self._call_tool(messages, _EXTRACTION_TOOL, "submit_slot_extractions")

@@ -32,4 +32,13 @@ SITE_SYNONYMS = {
     "sants estacio": "Sants",
     "the station": "Sants",
     "sagrera": "La Sagrera",
+    # Spanish and Catalan for the same descriptive names. Site names are proper
+    # nouns and mostly survive either language intact, but what people call a
+    # place instead of its name does not.
+    "la estacion": "Sants",
+    "estacio": "Sants",
+    "el puerto": "Zona Franca",
+    "la franca": "Zona Franca",
+    "el poble nou": "Poblenou",
+    "la sagrera": "La Sagrera",
 }
