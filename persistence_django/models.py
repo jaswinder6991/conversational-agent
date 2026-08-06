@@ -10,6 +10,10 @@ class Conversation(models.Model):
     slots = models.JSONField(default=dict)
     context = models.JSONField(default=dict)
     is_complete = models.BooleanField(default=False)
+    # Engine bookkeeping rather than conversation content: how many consecutive
+    # turns recorded nothing. It lives here rather than in `context`, which is
+    # what the organisation knew before the call and is read back to employees.
+    turns_without_progress = models.IntegerField(default=0)
     structured_output = models.JSONField(null=True, blank=True)
     conversation_summary = models.TextField(null=True, blank=True)
     sentiment = models.CharField(max_length=20, null=True, blank=True)

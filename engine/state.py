@@ -23,6 +23,16 @@ class SlotState(BaseModel):
     value: Any | None = None
     attempts: int = 0
 
+    turns_open: int = 0
+    """How many turns this slot has been put in front of the model unanswered.
+
+    Distinct from `attempts`, which counts times an answer was *tried* and did
+    not stick. A slot nobody ever asks about never gets an attempt, so without
+    this it sits at zero forever and the conversation can never finish — which
+    is exactly how a check-in ends with the agent saying goodbye while the
+    engine still considers it open. Counting exposure rather than failure is
+    what lets the engine give up on a question that is simply never reached."""
+
     last_error: str | None = None
     """Why the most recent attempt at this slot didn't land, in words that can
     be said out loud — it is fed into the next turn's prompt (see
@@ -56,6 +66,17 @@ class ConversationState(BaseModel):
     slots: dict[str, SlotState] = Field(default_factory=dict)
     is_complete: bool = False
     context: dict[str, Any] = Field(default_factory=dict)
+
+    turns_without_progress: int = 0
+    """Consecutive turns that recorded nothing new.
+
+    The stall signal. A slot waiting its turn in a long workflow looks exactly
+    like a slot nobody will ever answer if you only count how long it has been
+    open — the difference is whether the conversation is still moving. While
+    answers keep landing, an outstanding question is simply queued; once several
+    turns pass and nothing lands at all, the agent is asking something the
+    employee is not going to answer, and pressing further just repeats the
+    question until they hang up."""
 
     def open_slot_names(self) -> list[str]:
         """Slots that still need an answer: freshly OPEN or awaiting clarification."""

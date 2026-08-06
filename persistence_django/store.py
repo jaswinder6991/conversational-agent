@@ -68,6 +68,7 @@ class DjangoPersistenceStore:
                 "slots": _slots_to_json(state),
                 "context": state.context,
                 "is_complete": state.is_complete,
+                "turns_without_progress": state.turns_without_progress,
             },
         )
         if not created:
@@ -80,7 +81,11 @@ class DjangoPersistenceStore:
             row.slots = _slots_to_json(state)
             row.context = state.context
             row.is_complete = state.is_complete
-            row.save(update_fields=["turn_index", "slots", "context", "is_complete", "updated_at"])
+            row.turns_without_progress = state.turns_without_progress
+            row.save(update_fields=[
+                "turn_index", "slots", "context", "is_complete",
+                "turns_without_progress", "updated_at",
+            ])
 
         if new_messages:
             ConversationMessage.objects.bulk_create(
@@ -135,4 +140,5 @@ def _state_from_row(row: Conversation) -> ConversationState:
         slots=slots,
         is_complete=row.is_complete,
         context=row.context,
+        turns_without_progress=row.turns_without_progress,
     )

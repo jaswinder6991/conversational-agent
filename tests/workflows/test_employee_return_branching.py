@@ -468,3 +468,95 @@ async def test_one_utterance_can_answer_a_gating_slot_and_the_slot_it_gates(work
     assert output["accommodation_details"] == "avoid prolonged standing"
     assert output["weekly_hours"] == 20
     assert output["manager_follow_up"] is True
+
+
+# 12. Giving up on a question nobody answers ---------------------------------------
+
+
+async def test_a_stalled_conversation_finishes_with_the_unanswered_slot_deferred(
+    workflow, initial_state
+):
+    """An employee who talks past a question forever used to hang the
+    conversation open indefinitely.
+
+    `attempts` cannot catch this: it only moves when an answer was tried and
+    rejected, and here nothing is ever reported for the slot at all. So it sat
+    OPEN at zero attempts, the conversation never completed, finalization never
+    ran, and a record with a summary and a structured output was replaced by no
+    record at all — a worse outcome than the one missing field.
+
+    Finishing is the right call. A human interviewer also hangs up with
+    something unasked, and DEFERRED says exactly that: not answered, not
+    assumed, and visible to whoever reads the output."""
+    answered_everything_but_the_reason = [
+        _answer("availability_confirmed", True),
+        _answer("return_date", REVISED_RETURN),
+        _answer("medical_clearance", True),
+        _answer("accommodation_needed", False),
+        _answer("weekly_hours", 40),
+        _answer("shift_preference", "morning"),
+        _answer("manager_callback_requested", False),
+    ]
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(agent_message="Got it.", extractions=answered_everything_but_the_reason),
+            # The employee keeps talking, and none of it is the delay reason.
+            TurnScript(agent_message="Sure. And what held it up?", extractions=[]),
+            TurnScript(agent_message="No problem. Was there a reason for the delay?", extractions=[]),
+            TurnScript(agent_message="Understood.", extractions=[]),
+            TurnScript(agent_message="No problem at all.", extractions=[]),
+        ],
+        final_synthesis=FinalSynthesis(
+            conversation_summary="David returns a week late; no reason given.", sentiment="neutral"
+        ),
+    )
+    engine = make_engine(fake)
+
+    # Three barren turns set the counter; the fourth is the one that acts on it,
+    # because the sweep runs when the next turn is planned.
+    state = initial_state
+    for _ in range(5):
+        outcome = await engine.handle_turn(state, workflow, TRANSCRIPT_SEED + [msg("user", "thanks")])
+        state = outcome.new_state
+
+    assert outcome.is_complete is True
+    assert state.slots["return_delay_reason"].status == SlotStatus.DEFERRED
+
+    deferrals = [
+        e for e in outcome.events
+        if e.event_type == EventType.SLOT_DEFERRED and e.slot_name == "return_delay_reason"
+    ]
+    assert deferrals[0].detail["reason"] == "conversation_stalled"
+
+    # Deferred is not the same as answered: the reason stays absent from the
+    # record rather than being filled in with a guess, and a human is asked to
+    # close the loop.
+    output = (await make_finalizer(fake).finalize(state, workflow, TRANSCRIPT_SEED)).output
+    assert output["return_delay_reason"] is None
+    assert output["return_status"] == "delayed"
+
+
+async def test_progress_resets_the_stall_counter(workflow, initial_state):
+    """Otherwise a long conversation would give up on its own back half: a slot
+    at the end of a ten-slot workflow waits many turns through nobody's fault,
+    and that is queueing, not stalling. Only turns that record nothing count."""
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[
+            TurnScript(agent_message="Right.", extractions=[_answer("availability_confirmed", True)]),
+            TurnScript(agent_message="Right.", extractions=[]),
+            TurnScript(agent_message="Right.", extractions=[]),
+            TurnScript(agent_message="Right.", extractions=[_answer("return_date", SCHEDULED_RETURN)]),
+            TurnScript(agent_message="Right.", extractions=[]),
+        ]
+    )
+    engine = make_engine(fake)
+
+    state = initial_state
+    for _ in range(5):
+        outcome = await engine.handle_turn(state, workflow, TRANSCRIPT_SEED + [msg("user", "mm")])
+        state = outcome.new_state
+
+    # Five turns, but never three barren ones in a row.
+    assert state.turns_without_progress == 1
+    assert outcome.is_complete is False
+    assert state.slots["medical_clearance"].status == SlotStatus.OPEN

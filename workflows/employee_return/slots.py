@@ -57,7 +57,20 @@ def _return_needs_a_reason(state: ConversationState) -> bool:
 
 AVAILABILITY_CONFIRMED = SlotDefinition(
     name="availability_confirmed",
-    description="Whether the employee confirms they are available/on track to return to work.",
+    description=(
+        "Whether the employee is on track to come back at all. Giving or accepting "
+        "a return date answers this: someone who says 'I'll be back on the 8th' has "
+        "confirmed they are returning, so record true from that alone — there is no "
+        "separate question to ask. It is false only if they say they cannot return, "
+        "or do not know whether they can."
+    ),
+    # Worded this way because the old phrasing ("whether the employee confirms
+    # they are available/on track") described something the conversation had
+    # already established by the time anyone could ask it. The reply model
+    # rightly refused to ask a question the employee had just answered, and
+    # extraction never reported a slot nobody asked about, so it stayed open and
+    # held conversations back from ever completing. A slot has to be answerable
+    # by something a person would actually say.
     validate_value=to_bool,
 )
 

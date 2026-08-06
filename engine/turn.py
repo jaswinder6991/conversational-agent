@@ -105,9 +105,21 @@ class TurnEngine:
         llm: LLMProvider,
         max_attempts_per_slot: int = 3,
         knowledge: KnowledgeBase | None = None,
+        max_turns_open_per_slot: int | None = None,
+        max_stalled_turns: int = 3,
     ) -> None:
         self._llm = llm
         self._max_attempts_per_slot = max_attempts_per_slot
+        # None means "scale with the workflow" — see `_patience_for`. A fixed
+        # number cannot be right for both a three-slot workflow and a ten-slot
+        # one, and getting it too small is worse than too large: it throws away
+        # an answer the user was about to give.
+        self._max_turns_open_per_slot = max_turns_open_per_slot
+        # Three turns of the employee saying things that record nothing. Two is
+        # too eager — a policy question and a "sorry, say that again?" are both
+        # normal and neither teaches the record anything. Past three, the agent
+        # is asking something they are not going to answer.
+        self._max_stalled_turns = max_stalled_turns
         # Defaults to a null implementation rather than None, so "no knowledge
         # base" needs no branch anywhere below.
         self._knowledge = knowledge or NullKnowledgeBase()
@@ -235,6 +247,19 @@ class TurnEngine:
         # state.slots dict order, which is NOT guaranteed to survive a round
         # trip through a JSONB column (Postgres reorders object keys).
         open_slots = self._open_slots_in_declared_order(state, workflow)
+        events.extend(
+            self._give_up_on_unreached_slots(state, open_slots, self._patience_for(workflow))
+        )
+        open_slots = self._open_slots_in_declared_order(state, workflow)
+
+        # Before the completeness check, not after. The user spent a turn to get
+        # here, so this one is used up either way — and the giving-up sweep above
+        # can finish a conversation on this very turn, which would otherwise
+        # return a plan carrying the *stored* turn_index. `save_turn` rejects a
+        # write that does not advance it, so the finished conversation would be
+        # thrown away and the user would see their last answer do nothing.
+        state.turn_index += 1
+
         pending = self._pending_confirmation(state, workflow)
         if not open_slots and not pending:
             return TurnPlan(state=state, events=events, is_complete=True)
@@ -247,7 +272,6 @@ class TurnEngine:
             if name in slot_map and slot_map[name] not in open_slots:
                 open_slots = open_slots + [slot_map[name]]
 
-        state.turn_index += 1
         return TurnPlan(
             state=state,
             open_slots=open_slots,
@@ -345,6 +369,15 @@ class TurnEngine:
                 # conversation, or REFUSED) and are correctly dropped.
                 break
 
+        # Progress is anything the record did not already know. A turn that
+        # only produced a rejection or a clarification counts as no progress:
+        # the employee said something, but nothing was learned from it.
+        progressed = any(
+            event.event_type in (EventType.SLOT_FILLED, EventType.SLOT_REFUSED)
+            for event in events
+        )
+        state.turns_without_progress = 0 if progressed else state.turns_without_progress + 1
+
         if not state.open_slot_names() and not self._pending_confirmation(state, workflow):
             return self._complete(state, events, agent_message=agent_message)
 
@@ -422,6 +455,10 @@ class TurnEngine:
         slot_state.value = cleaned
         slot_state.status = SlotStatus.FILLED
         slot_state.attempts = 0
+        # A slot that lands has not been "waiting" for anything. If a later
+        # correction reopens it, it gets the full patience again rather than
+        # inheriting a count from before it was ever answered.
+        slot_state.turns_open = 0
         # A slot that eventually landed must not keep complaining about how it
         # got there — the next prompt would ask the model to explain a problem
         # that is already resolved.
@@ -434,6 +471,60 @@ class TurnEngine:
         if raw != detail["value"]:
             detail["raw"] = raw
         return self._event(state, EventType.SLOT_FILLED, slot_def.name, detail=detail)
+
+    def _patience_for(self, workflow: WorkflowDefinition) -> int:
+        """How many turns a slot may sit unanswered before the engine drops it.
+
+        One turn per slot in the workflow, plus two. The worst legitimate case
+        is a conversation that resolves exactly one slot per turn, which is what
+        happens when an employee answers narrowly; the last slot in declaration
+        order then waits for every other one before its turn comes. Anything
+        less than that deferred a question the user was about to answer — the
+        cost of being too patient is a slightly longer conversation, and the
+        cost of being too impatient is a discarded answer."""
+        if self._max_turns_open_per_slot is not None:
+            return self._max_turns_open_per_slot
+        return len(workflow.slots) + 2
+
+    def _give_up_on_unreached_slots(
+        self, state: ConversationState, open_slots: list[SlotDefinition], limit: int
+    ) -> list[ConversationEvent]:
+        """Defer a slot that has been offered to the model repeatedly and never
+        asked about.
+
+        `attempts` only moves when an answer was tried and rejected, so it
+        cannot see this case: nobody ever asked, so nothing was ever tried. The
+        slot stays OPEN at zero attempts forever, the conversation can never
+        complete, and finalization never runs — a record with a summary and a
+        structured output is replaced by no record at all, which is worse than
+        the one missing field.
+
+        Giving up is the right call rather than pressing harder. A human
+        interviewer also finishes with something unasked, and DEFERRED already
+        means exactly that: not answered, not assumed, visible to whoever reads
+        the output. It is also not final — DEFERRED slots stay revisable, so a
+        late answer still lands."""
+        stalled = state.turns_without_progress >= self._max_stalled_turns
+        events: list[ConversationEvent] = []
+        for slot_def in open_slots:
+            slot_state = state.slots[slot_def.name]
+            slot_state.turns_open += 1
+            if not stalled and slot_state.turns_open < limit:
+                continue
+            slot_state.status = SlotStatus.DEFERRED
+            events.append(
+                self._event(
+                    state,
+                    EventType.SLOT_DEFERRED,
+                    slot_def.name,
+                    detail={
+                        "reason": "conversation_stalled" if stalled else "never_reached",
+                        "turns_open": slot_state.turns_open,
+                        "turns_without_progress": state.turns_without_progress,
+                    },
+                )
+            )
+        return events
 
     def _mark_unresolved(
         self,
@@ -548,6 +639,10 @@ class TurnEngine:
                 # complaint is about a value they never re-said, and the agent
                 # would apologise for it.
                 slot_state.last_error = None
+                # Same reasoning for the patience counter: a branch that opens
+                # late is a question being asked for the first time, however
+                # long the conversation has been running.
+                slot_state.turns_open = 0
         return events
 
     def _complete(
