@@ -167,3 +167,59 @@ async def test_generate_final_synthesis_parses_a_valid_tool_call(tiny_workflow):
     )
     assert synthesis.conversation_summary == "All good."
     assert synthesis.sentiment == "positive"
+
+
+async def test_final_synthesis_never_ends_on_an_assistant_message(tiny_workflow):
+    """Anthropic reads a trailing assistant message as a prefill to continue,
+    and the Claude 5 models reject it outright. Synthesis is the one call whose
+    transcript ends with the agent (it runs after the closing line, unlike
+    extraction, which runs while the reply is still streaming), so it is the
+    only one that can hit this. It failed silently for a while — finalization
+    degrades to an empty summary rather than raising — which is exactly why it
+    is worth a test rather than a comment."""
+    args = json.dumps({"conversation_summary": "Done.", "sentiment": "neutral"})
+    completions = FakeChatCompletions(response=make_tool_call_response(args))
+    provider = _provider(FakeOpenAIClient(completions))
+
+    from engine.state import ConversationState
+
+    await provider.generate_final_synthesis(
+        transcript=[
+            Message(role="user", content="yes"),
+            Message(role="agent", content="Thanks, that's everything."),
+        ],
+        state=ConversationState(workflow_name=tiny_workflow.name),
+        workflow=tiny_workflow,
+    )
+
+    assert completions.calls[0]["messages"][-1]["role"] == "user"
+
+
+async def test_only_the_reply_is_routed_by_latency(tiny_workflow):
+    """OpenRouter balances on price by default, which on a live call shows up
+    as an inconsistent pause before the agent speaks. Routing the reply by
+    latency fixes that, but it must not reach extraction: that call forces a
+    tool choice, provider support for forcing varies, and a fallback to one
+    that ignores it would corrupt the record instead of merely being slow."""
+    completions = FakeStreamingCompletions(chunks=["Hi"])
+    provider = _provider(FakeOpenAIClient(completions))
+    async for _ in provider.stream_reply(
+        transcript=[Message(role="user", content="yes")],
+        open_slots=tiny_workflow.slots,
+        known_slots=[],
+        workflow=tiny_workflow,
+    ):
+        pass
+    assert completions.calls[0]["extra_body"]["provider"]["sort"] == "latency"
+
+    extraction = FakeChatCompletions(
+        response=make_tool_call_response(json.dumps({"slot_extractions": []}))
+    )
+    provider = _provider(FakeOpenAIClient(extraction))
+    await provider.extract_slots(
+        transcript=[Message(role="user", content="yes")],
+        open_slots=tiny_workflow.slots,
+        known_slots=[],
+        workflow=tiny_workflow,
+    )
+    assert "extra_body" not in extraction.calls[0]

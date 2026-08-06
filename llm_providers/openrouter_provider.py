@@ -32,6 +32,19 @@ DEFAULT_MODEL = "anthropic/claude-haiku-4.5"
 DEFAULT_TIMEOUT_SECONDS = 30.0
 DEFAULT_MAX_RETRIES = 1
 
+# OpenRouter serves a given model from several providers and by default balances
+# on price. For the reply that is the wrong axis: measured over interleaved runs
+# against the same prompt, default routing reached the first token in 1.22s
+# median with a long tail (2.06s worst), while latency-sorted routing reached it
+# in 0.57s with almost no spread (0.48-0.71s). On a voice call the tail is what
+# gets noticed — a caller hears an inconsistent pause, not an average.
+#
+# Deliberately scoped to `stream_reply`. Extraction forces a tool call, and
+# support for that varies between providers; routing it by latency could land on
+# one that ignores the forcing and turn a correctness-critical call into a silent
+# failure. The reply is plain text with no tool surface, so it is the safe half.
+REPLY_ROUTING = {"provider": {"sort": "latency"}}
+
 _EXTRACTION_TOOL = {
     "type": "function",
     "function": {
@@ -40,6 +53,18 @@ _EXTRACTION_TOOL = {
         "parameters": SlotExtractions.model_json_schema(),
     },
 }
+
+_FINAL_INSTRUCTION = "The conversation has ended. Summarise it now."
+"""Appended so the synthesis call does not end on an assistant message.
+
+Unlike extraction — which runs while the agent's reply is still streaming and
+therefore always ends on the user — this one runs after the closing line has
+been said, so the transcript's last turn is the agent's. Anthropic reads a
+trailing assistant message as a prefill to continue, and the Claude 5 models
+reject it outright ("does not support assistant message prefill") on every
+provider OpenRouter routes to. Haiku accepts it, which is why this surfaced only
+when extraction moved to a stronger model: the failure is survivable
+(`FinalizationEngine` degrades to an empty summary) and so it was silent."""
 
 _FINAL_TOOL = {
     "type": "function",
@@ -116,7 +141,10 @@ class OpenRouterLLMProvider:
         )
         try:
             stream = await self._client.chat.completions.create(
-                model=self._reply_model, messages=messages, stream=True
+                model=self._reply_model,
+                messages=messages,
+                stream=True,
+                extra_body=REPLY_ROUTING,
             )
             async for chunk in stream:
                 if not chunk.choices:
@@ -168,6 +196,7 @@ class OpenRouterLLMProvider:
         workflow: WorkflowDefinition,
     ) -> FinalSynthesis:
         messages = messages_to_openai(transcript, build_final_system_prompt(workflow))
+        messages.append({"role": "user", "content": _FINAL_INSTRUCTION})
         arguments = await self._call_tool(messages, _FINAL_TOOL, "submit_final_synthesis")
         try:
             return FinalSynthesis.model_validate(arguments)

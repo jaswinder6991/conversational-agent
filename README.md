@@ -175,7 +175,7 @@ How it behaves:
 
 - **A heuristic decides whether to search, not a model.** Most turns are plain answers where a lookup only adds latency. A question mark or opening question word gates it (`knowledge_pgvector/gate.py`, accent-folded because transcribed speech drops accents).
 - **The similarity floor is measured.** Off-topic questions peak at 0.27 against this corpus; on-topic ones run 0.29 to 0.63. The floor sits at 0.30. The prompt is the second filter, telling the model to decline rather than stretch a weak extract.
-- **Cross-lingual retrieval is weaker.** A Spanish question scores about 0.56; an English one about the same passage scores 0.29 to 0.39. Some English questions retrieve nothing and the agent answers ungrounded rather than wrongly.
+- **Cross-lingual retrieval works, with less headroom.** The corpus is Spanish. On four matched questions, the Spanish wording scores 0.54 to 0.61 and the English wording 0.37 to 0.49 against the same passages. Both clear the floor, so English chat is grounded too, but an English question near the edge of the document's subject matter is the first to fall through and be answered ungrounded.
 
 Retrieval cannot fail a conversation. An unseeded table, a missing extension or a timed-out embedding call each return no passages and the call continues. The event log records `KNOWLEDGE_RETRIEVED` with the cited sources and top score.
 
@@ -262,7 +262,9 @@ What ships here is the demo shape. The app runs each call's media in the same ev
 | `openai/gpt-oss-120b` | — | — | *malformed tool call* |
 | `qwen/qwen3.7-flash` | — | — | *provider error* |
 
-Same prompts, same transcript, same code: 4x on time-to-first-token and roughly 20x on extraction for one environment variable. Three of the six could not produce a valid extraction against the tool schema at all. This is one transcript, not an eval harness; see improvements.
+Same prompts, same transcript, same code: 4x on time-to-first-token and roughly 20x on extraction for one environment variable. Three of the six could not produce a valid extraction against the tool schema at all. This is one transcript, not an eval harness; see improvements. Those figures, and the 1.0s above, were measured under OpenRouter's default routing, which is what the next paragraph changes.
+
+**The reply is routed by latency, not price.** OpenRouter serves one model from several providers and balances on cost by default. On the same prompt and the same model, interleaved runs reached the first token in 1.22s median with a 2.06s tail; asking for the lowest-latency provider instead gave 0.57s median across a 0.48–0.71s spread. On a call the tail is what gets noticed, because a caller hears an inconsistent pause rather than an average one. This applies to the reply only. Extraction forces a tool call and provider support for forcing varies, so routing it by speed risks landing on one that ignores the forcing, which trades a slow record for a wrong one.
 
 **Failures degrade rather than crash.** A failed reply loses the turn and the user is asked again. A failed extraction leaves slots unchanged. A failed final synthesis still writes the structured output and records the failure, because the turn marking the conversation complete has already committed and raising would strand it with no output and no retry path.
 
