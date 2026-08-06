@@ -119,12 +119,13 @@ class ScriptedFakeLLMProvider:
         clarifications: dict[str, str] | None = None,
         pending_confirmation: dict[str, str] | None = None,
         briefing: dict[str, str] | None = None,
+        candidate_slots: list[SlotDefinition] | None = None,
         workflow: WorkflowDefinition,
         language: str = "en",
     ) -> SlotExtractions:
         self._record(
             "extract_slots", transcript, open_slots, known_slots, language, clarifications,
-            pending_confirmation, briefing,
+            pending_confirmation, briefing, candidate_slots=candidate_slots,
         )
         turn = self._turn_for("extract_slots", transcript, open_slots)
         if turn.extraction_error is not None:
@@ -155,6 +156,7 @@ class ScriptedFakeLLMProvider:
         pending_confirmation=None,
         briefing=None,
         passages=None,
+        candidate_slots=None,
     ) -> None:
         self.calls.append(
             {
@@ -172,6 +174,7 @@ class ScriptedFakeLLMProvider:
                 "pending_confirmation": dict(pending_confirmation or {}),
                 "briefing": dict(briefing or {}),
                 "passages": [p.source for p in passages or []],
+                "candidate_slots": [s.name for s in candidate_slots or []],
             }
         )
 

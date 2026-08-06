@@ -212,6 +212,7 @@ def build_extraction_system_prompt(
     clarifications: dict[str, str] | None = None,
     pending_confirmation: dict[str, str] | None = None,
     briefing: dict[str, str] | None = None,
+    candidate_slots: list[SlotDefinition] | None = None,
 ) -> str:
     """Prompt for the *structured* half of a turn. Runs off the critical path
     against the same transcript, and is the only call that emits a tool call.
@@ -226,6 +227,15 @@ def build_extraction_system_prompt(
         "for it — for example revising a date they gave earlier. Otherwise leave them "
         f"out entirely:\n{known}"
         if known
+        else ""
+    )
+    candidate_section = (
+        "\n\nThese are follow-ups that only apply once one of the questions above is "
+        "answered a particular way. The user often answers a question and its follow-up "
+        "in one sentence, so report them when that happens; anything that turns out not "
+        "to apply is discarded, and reporting one costs nothing:\n"
+        f"{_open_slots_block(candidate_slots, None)}"
+        if candidate_slots
         else ""
     )
     confirmation_section = "".join(
@@ -250,6 +260,7 @@ def build_extraction_system_prompt(
         "Still outstanding (the user may answer more than one at once, or answer "
         "something they weren't asked yet — only report what they actually said):\n"
         f"{_open_slots_block(open_slots, clarifications)}"
+        f"{candidate_section}"
         f"{known_section}"
         f"{_briefing_block(briefing)}"
         f"{confirmation_section}\n\n"
@@ -269,7 +280,15 @@ def build_extraction_system_prompt(
         "same sentence — e.g. 'Yes, I can't stand for long periods' answers a yes/no "
         "accommodation question AND gives the accommodation detail; extract both if both "
         "slots are listed above. Don't mark a slot 'unresolved' just because the sentence "
-        "contains more than a bare yes/no."
+        "contains more than a bare yes/no.\n\n"
+        "The value of a yes/no slot is ALWAYS true or false, never a phrase. Someone who "
+        "describes the thing is answering yes to whether they need it: 'I can't lift "
+        "anything heavy for a few weeks' is true for a yes/no accommodation slot, not the "
+        "text. Judge the boolean from what they meant rather than defaulting to yes — 'my "
+        "doctor hasn't signed me off yet' is false for a yes/no clearance slot. If the "
+        "detail has no slot of its own listed above, report the boolean and let the detail "
+        "go; it will be asked for separately. Putting the phrase in the yes/no slot loses "
+        "both halves, because the value is rejected and the follow-up question never opens."
     )
 
 

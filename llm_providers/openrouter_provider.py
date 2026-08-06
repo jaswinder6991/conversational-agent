@@ -164,6 +164,7 @@ class OpenRouterLLMProvider:
         clarifications: dict[str, str] | None = None,
         pending_confirmation: dict[str, str] | None = None,
         briefing: dict[str, str] | None = None,
+        candidate_slots: list[SlotDefinition] | None = None,
         workflow: WorkflowDefinition,
         language: str = DEFAULT_LANGUAGE,
     ) -> SlotExtractions:
@@ -180,6 +181,7 @@ class OpenRouterLLMProvider:
                 clarifications=clarifications,
                 pending_confirmation=pending_confirmation,
                 briefing=briefing,
+                candidate_slots=candidate_slots,
             ),
         )
         arguments = await self._call_tool(messages, _EXTRACTION_TOOL, "submit_slot_extractions")

@@ -390,6 +390,34 @@ async def test_llm_failure_recovers_on_next_turn(workflow, initial_state):
 # 11. Multi-fact answer across a branch -------------------------------------------
 
 
+async def test_a_branch_blocked_slot_is_offered_to_extraction_but_not_to_the_reply(
+    workflow, initial_state
+):
+    """The engine could always apply both halves of "I need something, I can't
+    lift anything heavy" in one turn — but only if the model reported both, and
+    accommodation_details is NOT_APPLICABLE until its parent lands, so it was
+    never in the prompt. With nowhere to put the detail, a real model put it in
+    the yes/no slot instead, where the validator rejected it and took the parent
+    down with it: one clear sentence, two empty fields.
+
+    It goes to extraction only. In the reply prompt it would have the agent
+    asking about branches that have not opened."""
+    fake = ScriptedFakeLLMProvider(
+        turn_script=[TurnScript(agent_message="Noted.", extractions=[])]
+    )
+    await make_engine(fake).handle_turn(
+        initial_state, workflow, TRANSCRIPT_SEED + [msg("user", "hello")]
+    )
+
+    extraction = fake.extraction_calls[0]
+    assert "accommodation_details" in extraction["candidate_slots"]
+    assert "accommodation_details" not in extraction["open_slots"]
+
+    reply = [call for call in fake.calls if call["method"] == "stream_reply"][0]
+    assert "accommodation_details" not in reply["open_slots"]
+    assert not reply.get("candidate_slots")
+
+
 async def test_one_utterance_can_answer_a_gating_slot_and_the_slot_it_gates(workflow, initial_state):
     """"Yes, I can't stand for long periods" answers accommodation_needed AND
     gives accommodation_details — but details is NOT_APPLICABLE until needed

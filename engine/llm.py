@@ -71,6 +71,7 @@ class LLMProvider(Protocol):
         clarifications: dict[str, str] | None = None,
         pending_confirmation: dict[str, str] | None = None,
         briefing: dict[str, str] | None = None,
+        candidate_slots: list[SlotDefinition] | None = None,
         workflow: WorkflowDefinition,
         language: str = DEFAULT_LANGUAGE,
     ) -> SlotExtractions:
@@ -79,7 +80,12 @@ class LLMProvider(Protocol):
 
         Returns the whole container rather than just its list of slots: a turn
         can also report that the conversation's language changed, which is
-        state about the conversation rather than about any one slot."""
+        state about the conversation rather than about any one slot.
+
+        `candidate_slots` are slots a branch currently rules out, offered here
+        and nowhere else. They exist because one sentence often answers a yes/no
+        question and the follow-up it unlocks at the same time, and without them
+        the follow-up has no slot to go in at the moment it is said."""
         ...
 
     async def generate_final_synthesis(

@@ -64,6 +64,23 @@ class TurnPlan(BaseModel):
     Carried on the plan rather than read off `state` inside the prompt builders
     so that prompts stay a pure function of their arguments."""
 
+    candidate_slots: list[SlotDefinition] = Field(default_factory=list)
+    """Slots a branch predicate currently rules out, shown to extraction only.
+
+    A single sentence routinely answers a yes/no question and the follow-up that
+    the yes unlocks: "I do need something, I can't lift anything heavy for a
+    few weeks" is both `accommodation_needed` and `accommodation_details`. The
+    second slot is NOT_APPLICABLE while its parent is unanswered, so it is not
+    in `open_slots` and the model has nowhere to put the detail — which is how a
+    perfectly clear answer ends up as a phrase stuffed into a boolean slot,
+    rejected by the validator, taking the parent down with it.
+
+    Offering them costs nothing in safety, because `apply_extractions` decides
+    what actually lands: an extraction for a slot that is still NOT_APPLICABLE
+    when the fixpoint loop finishes is dropped. Deliberately kept out of
+    `open_slots` — the reply model must not start asking about branches that
+    have not opened."""
+
     pending_confirmation: dict[str, str] = Field(default_factory=dict)
     """Slot name -> the recorded value the agent still has to read back.
 
@@ -160,6 +177,7 @@ class TurnEngine:
                 clarifications=plan.clarifications,
                 pending_confirmation=plan.pending_confirmation,
                 briefing=briefing,
+                candidate_slots=plan.candidate_slots,
                 workflow=workflow,
                 language=language,
             )
@@ -233,6 +251,11 @@ class TurnEngine:
         return TurnPlan(
             state=state,
             open_slots=open_slots,
+            candidate_slots=[
+                slot_def
+                for slot_def in workflow.slots
+                if state.slots[slot_def.name].status == SlotStatus.NOT_APPLICABLE
+            ],
             known_slots=self._known_slots(state, workflow),
             clarifications={
                 slot_def.name: state.slots[slot_def.name].last_error

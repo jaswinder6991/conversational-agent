@@ -46,12 +46,18 @@ def to_bool(value: Any) -> bool:
             return False
     # Models put whole answers into yes/no slots — asked whether someone needs
     # help moving, reporting "Travel pass and later start time" rather than
-    # `true`. The message says what to do about it, because the model reads it
-    # on the next turn.
+    # `true`.
+    #
+    # Two models read this sentence and only one of them can act on it. The
+    # extraction model can fix the value; the reply model cannot, and it is the
+    # one that has to open its mouth next. An earlier version said "record just
+    # whether it was a yes or a no", which is an instruction to an extractor —
+    # the reply model found nothing it could say to a human in it and moved on
+    # to the next question, leaving the slot open and the answer lost. So this
+    # is phrased as the question to ask, per the note at the top of this module.
     raise ValidationFailure(
-        f"this is a yes/no question and the answer came through as {value!r} — "
-        "the specifics belong in the separate details question, so record just "
-        "whether it was a yes or a no"
+        f"they described {value!r} rather than answering the yes/no part, so ask "
+        "them to confirm it — something like 'so that's a yes, you do need that?'"
     )
 
 
