@@ -288,6 +288,7 @@ Two are less obvious. An import-graph test enforces the engine/business-logic bo
 
 ## Future improvements
 
+- **Asynchronous Persistence for Scalability.** Currently, all DB updates happen synchronously during a user turn, which slows down responses. By decoupling DB writes into a background task queue—using something like Celery—we can keep the chat interaction synchronous and responsive. This avoids race conditions, ensures each turn is correctly tied to its conversation, and allows the system to scale with a large number of parallel conversations.
 - **Evaluation harness.** Fixed transcripts per workflow, replayed against candidate models, scored on extraction accuracy, failure rate and turns-to-completion. `ConversationEvent` already records every slot transition, so runs are scoreable without a human reading transcripts. This is what would turn model choice from judgement into measurement.
 - **Typed workflow context.** `ConversationState.context` is an untyped dict, so a missing `employee_name` is a `KeyError` at conversation start. A `context_model` on `WorkflowDefinition` would let seed entry points build context by introspection and fail loudly at the boundary.
 - **A third workflow with a different shape.** Both existing workflows ask questions and record answers. One where an earlier answer decides whether a later question is legal at all would test whether the slot machine generalises, and is the case where a node graph would win.
