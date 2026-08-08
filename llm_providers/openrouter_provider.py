@@ -20,7 +20,11 @@ from llm_providers.prompts import (
     messages_to_openai,
 )
 
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+# Overridable so a load test can point the whole provider at a local mock that
+# speaks the same wire protocol — same SDK, same connection pool, same stream
+# parsing, same forced-tool-call path, only the host changes. Nothing in the
+# app should ever set this in normal operation.
+OPENROUTER_BASE_URL = os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
 # Kept in sync with config/settings.py, which is where the real defaults live —
 # everything in the app reaches this class through llm_providers.factory.
 DEFAULT_MODEL = "anthropic/claude-haiku-4.5"

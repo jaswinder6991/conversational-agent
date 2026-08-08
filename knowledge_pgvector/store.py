@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 
 from asgiref.sync import sync_to_async
 from django.conf import settings
@@ -13,7 +14,8 @@ from knowledge_pgvector.models import PolicyChunk
 
 logger = logging.getLogger(__name__)
 
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+# Same override as llm_providers.openrouter_provider — see the note there.
+OPENROUTER_BASE_URL = os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
 
 
 class PgVectorKnowledgeBase:
