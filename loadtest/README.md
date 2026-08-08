@@ -25,22 +25,35 @@ a config flip rather than a code edit.
 
 ### The numbers
 
-100 concurrent conversations, 180s, `max_connections=300` so both configurations
-run to completion and are comparable:
+100 concurrent conversations, `max_connections=300` so every configuration runs
+to completion and they are comparable on latency rather than on who errored
+first:
 
-| | unfixed | release + pool(20) |
-|---|---|---|
-| peak Postgres connections | 100 | **20** |
-| mean idle / active while loaded | 98.6 / 0.1 | 19.0 / 0.1 |
-| connection churn | 4,938 sessions (27.6/s) | **129 (0.6/s)** |
-| requests / failures | 5,062 / 0 | 5,056 / 0 |
-| conversations completed | 300 | 300 |
-| turn latency p50 | 4,100ms | 4,100ms |
+| | unfixed | release only | release + pool(20) |
+|---|---|---|---|
+| peak Postgres connections | 100 | 35 | **20** |
+| mean idle while loaded | 98.6 | **2.7** | 19.1 |
+| longest connection hold | 8.07s | **0.18s** | 67.8s † |
+| connection churn | 4,985 (19.3/s) | 14,221 (57.0/s) | **140 (0.5/s)** |
+| connects per request | ~1.0 | **~3.6** | ~0.03 |
+| requests / failures | 5,062 / 0 | 4,000 / 0 | 5,056 / 0 |
+| turn latency p50 | 4,100ms | 4,100ms | 4,100ms |
 
-Peak connections is now set by `DB_POOL_MAX_SIZE`, not by how many
-conversations are in flight. Latency and throughput are unchanged, which is the
-expected result: the app was never *slow*, it was holding a scarce resource it
-was not using.
+† Not a request holding a connection — that is a pooled connection sitting warm
+between uses, which is the pool working. Same reason the run ends with 20
+connections still open rather than draining to zero: psycopg keeps pool members
+and only shrinks toward `min_size` after `max_idle`. A plateau that *doesn't*
+drain is only a leak when pooling is off.
+
+The middle column is why the two flags belong together. Releasing alone fixes
+the hold completely — mean idle drops from 98.6 connections to 2.7, and the
+longest hold from eight seconds to under a fifth of one — but it pays for it in
+handshakes, going from about one connect per request to about 3.6. The pool
+makes those reopens free, and peak connections then follows
+`DB_POOL_MAX_SIZE` rather than how many conversations are in flight.
+
+Latency and throughput are unchanged throughout, which is the expected result:
+the app was never *slow*, it was holding a scarce resource it was not using.
 
 ### The ceiling it removes
 
@@ -73,8 +86,18 @@ docker compose up -d db
 ```
 
 Drop `--headless` and the `-u/-r/-t` flags for locust's web UI. Keep the sampler
-running for ~60s after the load stops — whether connections drain or keep
-climbing is the difference between a plateau and a leak.
+running for ~60s after the load stops — with pooling off, whether connections
+drain or keep climbing is the difference between a plateau and a leak. With
+pooling on, expect `DB_POOL_MAX_SIZE` connections to stay open afterwards;
+that is the pool, not a leak.
+
+The suite is worth running both ways, because the release is off by default and
+a run that never enables it cannot see a bug in it:
+
+```bash
+.venv/bin/python -m pytest -q
+DB_RELEASE_DURING_LLM=true .venv/bin/python -m pytest -q
+```
 
 To A/B, restart the app with `DB_RELEASE_DURING_LLM=true DB_POOL_MAX_SIZE=20`.
 To reproduce the comparable-baseline runs, `POSTGRES_MAX_CONNECTIONS=300 docker

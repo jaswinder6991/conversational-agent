@@ -58,6 +58,15 @@ def releasing(func: F) -> F:
         finally:
             if getattr(settings, "DB_RELEASE_DURING_LLM", False):
                 for connection in connections.all(initialized_only=True):
-                    connection.close()
+                    # Never close inside an enclosing transaction. Django does
+                    # not actually close one — it flags the connection
+                    # `closed_in_transaction` and marks it as needing rollback,
+                    # which poisons every query that follows. A request has no
+                    # outer atomic block so this is a no-op in production, but
+                    # pytest-django wraps each test in one, and any future
+                    # caller that wraps a store call in `atomic` would silently
+                    # corrupt it.
+                    if not connection.in_atomic_block:
+                        connection.close()
 
     return wrapper  # type: ignore[return-value]
