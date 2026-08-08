@@ -259,6 +259,9 @@ def conversation_detail(request, conversation_id):
                 knowledge=PgVectorKnowledgeBase(),
             )
             try:
+                # Note: Currently, the template uses only the DB row. 
+                # For consistency and clarity, consider passing in the outcome as well, 
+                # so the UI always reflects the latest LLM response and events.
                 async_to_sync(runner.advance)(conversation_id, form.cleaned_data["message"])
             except ConcurrentModificationError:
                 # The form's turn_index guard is check-then-act: two submissions
