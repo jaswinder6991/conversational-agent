@@ -67,6 +67,28 @@ DATABASES = {
     }
 }
 
+# Two independent knobs on how the app uses database connections. Both default
+# off, so the shipped behaviour is unchanged and a load test can measure one
+# against the other by flipping an environment variable rather than editing
+# code. They are designed to be turned on together — see persistence_django/db.py.
+#
+# DB_RELEASE_DURING_LLM closes the connection at the end of each database
+# operation instead of at the end of the request, so the ~4s a turn spends
+# waiting on OpenRouter costs no connection. On its own it trades one connect
+# per request for about four.
+#
+# DB_POOL_MAX_SIZE is what makes those extra opens free: psycopg's pool hands
+# back an established connection instead of a new handshake. Postgres then sees
+# at most this many connections no matter how many requests are in flight.
+DB_RELEASE_DURING_LLM = os.environ.get("DB_RELEASE_DURING_LLM", "false").lower() == "true"
+DB_POOL_MAX_SIZE = int(os.environ.get("DB_POOL_MAX_SIZE", "0"))
+if DB_POOL_MAX_SIZE:
+    # Django refuses pooling together with persistent connections, so
+    # CONN_MAX_AGE must stay at its default 0.
+    DATABASES["default"]["OPTIONS"] = {
+        "pool": {"min_size": 2, "max_size": DB_POOL_MAX_SIZE, "timeout": 10},
+    }
+
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
     {"NAME": "django.contrib.auth.password_validation.MinimumLengthValidator"},

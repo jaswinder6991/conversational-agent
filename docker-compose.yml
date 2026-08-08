@@ -5,12 +5,14 @@ services:
     # it. Built on the same Postgres major version, so an existing pgdata
     # volume carries over without re-initialising.
     image: pgvector/pgvector:pg16
-    # The stock ceiling is 100, which a load test reaches at 100 concurrent
-    # chat turns simply by existing — one connection per in-flight request.
-    # Raised so the baseline and the fixed configuration both run to completion
-    # and can be compared on latency rather than on who errored first. That the
-    # unfixed app walls at the stock 100 is a separate, deliberate measurement.
-    command: postgres -c max_connections=300
+    # Left at Postgres's stock 100. Overridable because the load test needs to
+    # raise it to compare the unfixed app against the fixed one — unfixed, this
+    # ceiling is reached at ~100 concurrent chat turns simply by existing, one
+    # connection per in-flight request, so a baseline run at the stock value
+    # measures who errored first rather than how either configuration performs.
+    # With DB_RELEASE_DURING_LLM and DB_POOL_MAX_SIZE on, 150 concurrent
+    # conversations sit at 20 connections and this never comes near being hit.
+    command: postgres -c max_connections=${POSTGRES_MAX_CONNECTIONS:-100}
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-employee_return}
       POSTGRES_USER: ${POSTGRES_USER:-employee_return}

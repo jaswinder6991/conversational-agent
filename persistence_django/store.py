@@ -10,6 +10,7 @@ from engine.events import ConversationEvent
 from engine.persistence import ConcurrentModificationError
 from engine.schema import FinalSynthesis
 from engine.state import ConversationState, Message, SlotState
+from persistence_django.db import releasing
 from persistence_django.models import Conversation
 from persistence_django.models import ConversationEvent as ConversationEventModel
 from persistence_django.models import ConversationMessage
@@ -34,6 +35,7 @@ class DjangoPersistenceStore:
     async def load_state(self, conversation_id: UUID) -> ConversationState:
         return await sync_to_async(self._load_state, thread_sensitive=True)(conversation_id)
 
+    @releasing
     def _load_state(self, conversation_id: UUID) -> ConversationState:
         row = Conversation.objects.get(id=conversation_id)
         return _state_from_row(row)
@@ -41,6 +43,10 @@ class DjangoPersistenceStore:
     async def load_transcript(self, conversation_id: UUID) -> list[Message]:
         return await sync_to_async(self._load_transcript, thread_sensitive=True)(conversation_id)
 
+    # The release that matters most: this is the last database call before the
+    # turn's two LLM calls, so without it the connection opened here is held
+    # for their whole duration.
+    @releasing
     def _load_transcript(self, conversation_id: UUID) -> list[Message]:
         rows = Conversation.objects.get(id=conversation_id).messages.order_by("created_at", "id")
         return [Message(role=row.role, content=row.content, created_at=row.created_at) for row in rows]
@@ -53,6 +59,9 @@ class DjangoPersistenceStore:
     ) -> None:
         await sync_to_async(self._save_turn, thread_sensitive=True)(state, new_messages, events)
 
+    # Outside `atomic`, so the transaction has committed before the connection
+    # is released — see persistence_django/db.py.
+    @releasing
     @transaction.atomic
     def _save_turn(
         self,
@@ -111,6 +120,7 @@ class DjangoPersistenceStore:
             conversation_id, output, synthesis
         )
 
+    @releasing
     def _append_final_synthesis(
         self, conversation_id: UUID, output: dict, synthesis: FinalSynthesis
     ) -> None:
