@@ -100,8 +100,8 @@ class TurnClaim(models.Model):
 
     @classmethod
     def release(cls, conversation_id: UUID, turn_index: int) -> None:
-        """Give the claim back after a turn that failed outright, so the same
-        submission can be retried immediately instead of waiting out the lease.
-        Only for turns that wrote nothing — a turn that lost the concurrency
-        race did happen and must keep its claim."""
+        """Give the claim back after a turn that raised, so the same submission
+        can be retried immediately instead of waiting out the lease. Not for a
+        turn that lost the store's concurrency race: that one did happen, it
+        simply lost, and it must keep its claim."""
         cls.objects.filter(conversation_id=conversation_id, turn_index=turn_index).delete()

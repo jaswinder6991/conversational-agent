@@ -302,9 +302,13 @@ def conversation_detail(request, conversation_id):
                 # fall-through into a 500.
                 pass
             except Exception:
-                # The turn failed outright and wrote nothing, so the index the
-                # client is holding is still the live one. Give the claim back
-                # rather than making them wait out the lease to retry.
+                # Give the claim back rather than making the client wait out the
+                # lease before retrying. Safe wherever the turn failed, not just
+                # before the write: either nothing was written and the index the
+                # client holds is still the live one, or the write landed and a
+                # resubmission of that index is rejected by the guard above
+                # before the claim is ever consulted. `append_final_synthesis`
+                # runs after `save_turn` commits, so that second case is real.
                 TurnClaim.release(row.id, row.turn_index)
                 raise
         # Stale/duplicate submissions (turn_index mismatch, already complete,
