@@ -78,27 +78,89 @@ The quickest view is the conversation page itself. Both the chat page and the vo
 
 ## Architecture
 
+One turn, end to end. The same path runs whether the user typed or spoke:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant T as Transport<br/>(chat POST / voice frame)
+    participant R as ConversationRunner
+    participant S as PersistenceStore<br/>(Postgres)
+    participant E as TurnEngine<br/>(stateless)
+    participant W as WorkflowDefinition<br/>(typed slots)
+    participant K as KnowledgeBase
+    participant L as LLMProvider
+
+    T->>R: advance(conversation_id, user_text)
+    R->>S: load_state + load_transcript
+    S-->>R: ConversationState (slots, context, turn_index)
+    R->>W: registry.get(state.workflow_name)
+
+    R->>E: handle_turn(state, workflow, transcript)
+
+    E->>W: re-run branch predicates
+    Note over E,W: plan_turn() — no LLM call.<br/>open / known / candidate slots,<br/>+ why the last answer was rejected
+
+    opt question detected (heuristic gate)
+        E->>K: search(last user text)
+        K-->>E: passages above score floor
+    end
+
+    par extraction dispatched first (slower)
+        E->>L: extract_slots() — last 6 messages, forced tool call
+        L-->>E: SlotExtractions + detected language
+    and reply streamed (latency-critical)
+        E->>L: stream_reply() — open slots + passages
+        L-->>E: text chunks
+        E-->>T: on_reply_chunk() — voice speaks from the first token
+    end
+
+    E->>W: validate each extracted value
+    Note over E,W: apply_extractions() to a fixpoint —<br/>one sentence can open a slot and fill it
+    E-->>R: TurnOutcome (new_state, agent_message, events, is_complete)
+
+    opt nothing left to ask
+        R->>W: build_output(state)
+        R->>L: generate_final_synthesis
+    end
+
+    R->>S: save_turn() — row lock, turn_index must advance
+    R->>S: append_final_synthesis() — after the save, never before
+    R-->>T: TurnOutcome
 ```
-                         ┌──────────────────────┐
-                         │  engine/             │
-                         │  slot state machine  │
-                         └──────────┬───────────┘
-                                    │ WorkflowDefinition, LLMProvider,
-                                    │ PersistenceStore, KnowledgeBase
-             ┌───────────────┬──────┴────────┬───────────────────┐
-             │               │               │                   │
-    ┌────────▼───────┐ ┌─────▼─────────┐ ┌───▼─────────────┐ ┌───▼──────────────┐
-    │ workflows/     │ │ llm_providers/│ │persistence_     │ │knowledge_pgvector│
-    │ employee_return│ │ OpenRouter    │ │      django/    │ │ policy chunks    │
-    │internal_mobilit│ │ reply +       │ │ Django ORM      │ │ + vector search  │
-    │ (typed slots)  │ │ extraction    │ │ + in-memory fake│ │ (optional)       │
-    └────────────────┘ └───────────────┘ └─────────────────┘ └──────────────────┘
-                    ▲                                      ▲
-         ┌──────────┴──────────┐                ┌──────────┴───────────┐
-         │ chat/               │                │ voice/               │
-         │ Django + HTMX       │                │ pipecat pipeline     │
-         └─────────────────────┘                └──────────────────────┘
+
+`TurnEngine` never touches the database: state goes in, new state comes out. That is what lets an HTTP request and a long-lived voice process drive the same conversation row without sharing memory. The last two steps are ordered deliberately — see `ConversationRunner`.
+
+What plugs into what. Each dashed edge is labelled with the protocol, because that is all the engine knows about:
+
+```mermaid
+flowchart TB
+    CHAT["chat/<br/>Django + HTMX"] --> RUN
+    VOICE["voice/<br/>pipecat pipeline"] --> RUN
+
+    subgraph core["engine/ — no business logic, no Django, no vendor SDK"]
+        RUN["ConversationRunner<br/>load → turn → finalize → save"]
+        TE["TurnEngine<br/>stateless slot machine"]
+        FIN[FinalizationEngine]
+        RUN --> TE
+        RUN --> FIN
+    end
+
+    TE -.->|WorkflowDefinition| WF
+    TE -.->|LLMProvider| LLM
+    FIN -.->|LLMProvider| LLM
+    TE -.->|KnowledgeBase| KB
+    RUN -.->|PersistenceStore| DB
+
+    subgraph impls["swappable implementations, each behind one protocol"]
+        WF["workflows/<br/>employee_return_v1<br/>internal_mobility_v1"]
+        LLM["llm_providers/<br/>OpenRouter + all prompts"]
+        DB["persistence_django/<br/>Django ORM (+ in-memory fake)"]
+        KB["knowledge_pgvector/<br/>policy chunks, optional"]
+    end
 ```
+
+Imports only ever run upward — nothing under `engine/` imports anything in the bottom row. It is also why the test suite runs with no database and no API key: swap two boxes for fakes and the top half is unchanged.
 
 **`engine/`** Core conversation engine. Implements the slot state machine, determines which information is still missing, applies workflow rules, validates extracted values and produces the next turn. Unaware of business workflows, UI or storage. `ConversationRunner` is the single entry point both transports use: load state, run the turn, finalize if complete, save.
 
@@ -216,6 +278,30 @@ python -m voice.preflight                # verify keys before dialling
 `voice.preflight` checks Postgres, OpenRouter, Deepgram and ElevenLabs, and reports whether the configured voice exists in your account. Run it first: inside a live WebRTC session, a rejected key and a missing voice id both present as "the bot never says anything".
 
 A call is a page in the app (`/chat/<id>/voice/`), not a separate tool. The browser side is plain `RTCPeerConnection` with no client SDK. Signalling is a single POST to `/api/offer`, sent after ICE gathering completes.
+
+Voice only differs at the edges. Note what is absent: there is no LLM service in the pipeline.
+
+```mermaid
+flowchart LR
+    subgraph pipe["one pipecat Pipeline per call"]
+        direction LR
+        IN["transport.input()<br/>WebRTC + Silero VAD"]
+        STT["Deepgram STT<br/>nova-3, multi-language"]
+        UT["UserTurnProcessor<br/>decides the turn ended"]
+        CEP["ConversationEngineProcessor<br/>sits where an LLM service would"]
+        TTS["ElevenLabs TTS"]
+        OUT["transport.output()"]
+        IN --> STT --> UT --> CEP --> TTS --> OUT
+    end
+
+    CEP -->|"runner.advance(on_reply_chunk)"| RUN[ConversationRunner]
+    RUN -->|text chunks| CEP
+
+    RUN --> PG[(Postgres)]
+    PG --> PANEL["transcript + slot panels<br/>poll transcript.json, 1s"]
+```
+
+`ConversationEngineProcessor` emits exactly the frames a pipecat LLM service would, which is why TTS still starts speaking on the first sentence. Chat is this picture with the media stages deleted and no `on_reply_chunk` — same runner, same workflow, same row.
 
 The transcript and slot panels beside the call poll `/chat/<id>/transcript.json` once a second and read Postgres, not the audio pipeline. Every turn is persisted before the agent finishes speaking it, so the same panels work for both surfaces and a voice call on a conversation you started by typing already has its history.
 
