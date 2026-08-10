@@ -1,6 +1,6 @@
 """Running one voice call, independent of how the connection was obtained.
 
-Two things produce a `SmallWebRTCConnection`: the FastAPI signalling endpoint
+Two things produce a `SmallWebRTCConnection`: the async Django signalling view
 in `voice/server.py` (the app's own voice UI) and pipecat's development runner
 via `voice/bot.py` (the debugging playground). Both hand it here, so there is
 exactly one definition of what a call *is* — same transport parameters, same

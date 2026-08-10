@@ -8,10 +8,11 @@
 # both workflows, both languages, text and voice, the admin — is linked from
 # the landing page it prints.
 #
-# Voice is deliberately not started here. A call is one process per call and it
-# needs a workflow and a language chosen up front (that choice configures
-# speech-to-text, the prompt and the voice together), so the landing page shows
-# the exact command for each combination instead of guessing one.
+# Voice runs in this same process: a call is a long-lived task on the server's
+# event loop, which is what the uvicorn note at the bottom is about.
+# `python -m voice.bot --conversation-id <uuid>` is the separate,
+# process-per-call version — pipecat's playground, for debugging a call frame
+# by frame.
 
 set -euo pipefail
 cd "$(dirname "$0")"
