@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import json
-from urllib.parse import urlencode
 
 from asgiref.sync import async_to_sync
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.views.decorators.http import require_POST
 
 from chat.forms import TurnForm
+from chat.models import TurnClaim
 from engine.conversation import ConversationRunner
 from engine.persistence import ConcurrentModificationError
 from engine.registry import registry
@@ -97,8 +98,8 @@ def _workflow_cards() -> list[dict]:
     a workflow that adds a language appears here with it automatically, and
     registering a third workflow puts it on this page with no edit here.
 
-    Both surfaces get a link rather than chat getting a link and voice getting
-    a command to copy: `?surface=voice` sends the same creation path to the
+    Both surfaces get a button rather than chat getting a link and voice getting
+    a command to copy: `surface=voice` sends the same creation path to the
     voice UI instead of the chat one.
     """
     cards = []
@@ -115,8 +116,10 @@ def _workflow_cards() -> list[dict]:
                     {
                         "code": code,
                         "label": LANGUAGE_NAMES.get(code, code),
-                        "chat_url": f"/chat/new/?{urlencode({**base, 'language': code})}",
-                        "voice_url": f"/chat/new/?{urlencode({**base, 'language': code, 'surface': 'voice'})}",
+                        # Form fields rather than a query string: creation is a
+                        # POST now, so the page renders a button per pair and
+                        # the template adds `surface` for the voice one.
+                        "fields": {**base, "language": code},
                     }
                     for code in workflow.opening_messages
                 ],
@@ -143,9 +146,21 @@ def home(request):
     )
 
 
+@require_POST
 def new_conversation(request):
-    """GET /chat/new/?workflow=...&employee_name=...&<seed context>
-    — seeds a conversation and redirects to it.
+    """POST /chat/new/ with workflow, employee_name and <seed context> as form
+    fields — seeds a conversation and redirects to it.
+
+    A POST because this writes. As a GET it ran on anything that touched the
+    URL: a browser refresh, a link prefetch, a crawler, an editor previewing a
+    pasted link — each one a conversation nobody started. POST -> redirect ->
+    GET leaves the reader on the conversation, so a refresh re-reads that
+    instead of seeding another.
+
+    This does not make creation *idempotent*: a double-clicked button still
+    starts two conversations, because there is nothing here to deduplicate on.
+    A turn has one — see chat.models.TurnClaim — but a new conversation would
+    need a stable reference from whatever asked for the outreach.
 
     This models the proactive-outreach flow: HR already knows who it's talking
     to, and knows whatever the system of record already holds, so all of it is
@@ -155,9 +170,9 @@ def new_conversation(request):
     nothing to compare a revised date against); for internal_mobility it means
     the employee's current location and the one being opened.
 
-    `language` selects the conversation language — try `?language=es`."""
-    workflow_name = request.GET.get("workflow", DEFAULT_WORKFLOW_NAME)
-    employee_name = request.GET.get("employee_name", "Alex")
+    `language` selects the conversation language — send `language=es`."""
+    workflow_name = request.POST.get("workflow", DEFAULT_WORKFLOW_NAME)
+    employee_name = request.POST.get("employee_name", "Alex")
     workflow = registry.get(workflow_name)
 
     engine = TurnEngine(llm=get_llm_provider())
@@ -165,7 +180,7 @@ def new_conversation(request):
 
     context = {"employee_name": employee_name}
     for param in SEED_CONTEXT_PARAMS:
-        value = request.GET.get(param)
+        value = request.POST.get(param)
         if value:
             context[param] = value
     state = ConversationState(workflow_name=workflow.name, context=context)
@@ -178,7 +193,7 @@ def new_conversation(request):
     # exist *before* it can be dialled — the greeting has to be written down for
     # the bot to speak it and for the transcript panel to show it — so voice
     # starts here too rather than creating its own.
-    route = "chat:voice" if request.GET.get("surface") == "voice" else "chat:conversation"
+    route = "chat:voice" if request.POST.get("surface") == "voice" else "chat:conversation"
     return redirect(route, conversation_id=outcome.new_state.conversation_id)
 
 
@@ -252,7 +267,17 @@ def conversation_detail(request, conversation_id):
     if request.method == "POST":
         form = TurnForm(request.POST)
         submitted_turn_matches = form.is_valid() and form.cleaned_data["turn_index"] == row.turn_index
-        if not row.is_complete and submitted_turn_matches:
+        # The claim is the last guard and the only atomic one. The two before it
+        # are check-then-act against a row read before the turn ran, and the
+        # window between the check and the write is the entire ~4s the turn
+        # spends in the model — long enough for a double-click to clear both.
+        # `and` short-circuits, so a stale or completed submission never
+        # consumes a claim.
+        if (
+            not row.is_complete
+            and submitted_turn_matches
+            and TurnClaim.claim(row.id, row.turn_index)
+        ):
             runner = ConversationRunner(
                 store=store,
                 llm=get_llm_provider(),
@@ -264,13 +289,30 @@ def conversation_detail(request, conversation_id):
                 # so the UI always reflects the latest LLM response and events.
                 async_to_sync(runner.advance)(conversation_id, form.cleaned_data["message"])
             except ConcurrentModificationError:
-                # The form's turn_index guard is check-then-act: two submissions
-                # racing can both pass it, and only one may land. The store is
-                # the real arbiter — losing that race is not an error, it just
-                # means someone else already advanced this conversation. Fall
-                # through and re-render whatever the winner produced.
+                # Still reachable with the claim in place: it only covers
+                # submissions that come through here, and the voice pipeline
+                # writes to the same conversation without one. The store is the
+                # real arbiter — losing that race is not an error, it just means
+                # someone else already advanced this conversation. Fall through
+                # and re-render whatever the winner produced, and *keep* the
+                # claim: this turn ran, it simply lost.
+                #
+                # Must stay above the handler below. Reversed, a lost race would
+                # release the claim and re-raise, turning a correct silent
+                # fall-through into a 500.
                 pass
-        # Stale/duplicate submissions (turn_index mismatch, already complete)
+            except Exception:
+                # Give the claim back rather than making the client wait out the
+                # lease before retrying. Safe wherever the turn failed, not just
+                # before the write: either nothing was written and the index the
+                # client holds is still the live one, or the write landed and a
+                # resubmission of that index is rejected by the guard above
+                # before the claim is ever consulted. `append_final_synthesis`
+                # runs after `save_turn` commits, so that second case is real.
+                TurnClaim.release(row.id, row.turn_index)
+                raise
+        # Stale/duplicate submissions (turn_index mismatch, already complete,
+        # already claimed)
         # fall straight through and just re-render current state — no error, no
         # double-processing.
         if request.headers.get("HX-Request"):

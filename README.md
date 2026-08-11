@@ -39,7 +39,7 @@ docker compose run --rm web python manage.py seed_demo_conversation \
 docker compose run --rm web python manage.py seed_demo_conversation --language es
 ```
 
-Conversations can also be started straight from a URL — this is what the landing page links to: `/chat/new/?workflow=internal_mobility_v1&employee_name=Priya&current_site=Zona+Franca&language=es`
+The landing page's buttons post `workflow`, `employee_name` and any seed context to `/chat/new/`, which creates the conversation and redirects to it. It is a form rather than a link because it writes — as a GET it ran on a refresh, a link prefetch, or anything else that touched the URL, each one a conversation nobody started. That does mean it now needs a CSRF token, so the way to start one headlessly is `seed_demo_conversation` above rather than curl.
 
 </details>
 
@@ -314,6 +314,8 @@ The transcript and slot panels beside the call poll `/chat/<id>/transcript.json`
 ## Scaling
 
 Text scales like an ordinary web app. `TurnEngine.handle_turn` is a pure function with nothing surviving between requests, so any worker can serve any turn. Concurrency is settled by the store: `save_turn` takes a row lock and rejects a `turn_index` that does not advance, so a double-submitted turn cannot be applied twice and no sticky sessions are needed.
+
+Correctness and cost are separate problems there, though. That guard runs *after* the turn's model calls, so a duplicate is rejected having already spent four seconds and two OpenRouter calls. `chat.models.TurnClaim` is the cheap half: an atomic insert on `(conversation, turn_index)` taken before the engine runs, which is the idempotency key for a chat turn. It is derived on the server rather than sent by the client — "advance conversation C from turn N" is the whole identity of the intent and both halves are already in the request — so nothing about the request contract changes and a client that has never heard of it is still deduplicated. A claim carries a lease so a process that dies mid-turn does not wedge the conversation, and is released outright if the turn fails and writes nothing. The store guard remains the arbiter: the voice pipeline writes to the same conversation without taking a claim.
 
 Voice does not. A call is a long-lived media session holding a WebRTC connection, a VAD model and open STT/TTS streams, so capacity is concurrent calls times per-bot memory, and the deployment shape is a bot-runner spawning a process per call. What keeps that affordable is that the bot holds no conversation state: everything durable is written to Postgres each turn, so a crashed bot loses the audio session, not the conversation.
 

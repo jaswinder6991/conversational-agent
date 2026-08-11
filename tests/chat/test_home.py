@@ -5,6 +5,7 @@ from the page, or a page that creates data just by being viewed.
 
 from __future__ import annotations
 
+import html
 import re
 
 import pytest
@@ -16,6 +17,9 @@ from persistence_django.models import Conversation
 
 pytestmark = pytest.mark.django_db
 
+_ENTRY_FORM = re.compile(r'<form class="entry"[^>]*action="/chat/new/".*?</form>', re.S)
+_HIDDEN_FIELD = re.compile(r'name="([^"]+)" value="([^"]*)"')
+
 
 def _conversation_id(location: str) -> str:
     """The two surfaces redirect to different shapes — `/chat/<id>/` and
@@ -24,9 +28,19 @@ def _conversation_id(location: str) -> str:
     return re.search(r"/chat/([0-9a-f-]{36})/", location).group(1)
 
 
-def _demo_links(client: Client) -> list[str]:
+def _demo_entries(client: Client) -> list[dict[str, str]]:
+    """Every way in the landing page offers, as the form data a browser would
+    post. They are forms rather than links because creation writes — as a GET,
+    a refresh or a link prefetch started a conversation."""
     body = client.get("/").content.decode()
-    return [link.replace("&amp;", "&") for link in re.findall(r'href="(/chat/new/\?[^"]+)"', body)]
+    return [
+        {name: html.unescape(value) for name, value in _HIDDEN_FIELD.findall(form)}
+        for form in _ENTRY_FORM.findall(body)
+    ]
+
+
+def _start(client: Client, entry: dict[str, str]):
+    return client.post(reverse("chat:new_conversation"), entry)
 
 
 def test_every_registered_workflow_appears(client):
@@ -37,29 +51,29 @@ def test_every_registered_workflow_appears(client):
         assert name in body
 
 
-def test_every_workflow_language_pair_has_a_link_on_both_surfaces(client):
+def test_every_workflow_language_pair_has_an_entry_on_both_surfaces(client):
     """A workflow's supported languages are the keys of its opening_messages,
-    and each one is offered as chat *and* as voice — voice is a link now, not a
-    command to copy into another terminal."""
+    and each one is offered as chat *and* as voice — voice is a button now, not
+    a command to copy into another terminal."""
     pairs = sum(len(registry.get(name).opening_messages) for name in registry.names())
-    links = _demo_links(client)
+    entries = _demo_entries(client)
 
-    assert len(links) == pairs * 2
-    assert len([link for link in links if "surface=voice" in link]) == pairs
+    assert len(entries) == pairs * 2
+    assert len([entry for entry in entries if entry.get("surface") == "voice"]) == pairs
 
 
-def test_every_demo_link_actually_starts_a_conversation(client):
+def test_every_demo_entry_actually_starts_a_conversation(client):
     """The failure this exists for: `internal_mobility_v1`'s opening message
-    interpolates `city` and `current_site`, so a link that omits
+    interpolates `city` and `current_site`, so an entry that omits
     them raises KeyError before the conversation exists. A reviewer clicking a
     button on the front page and getting a 500 is the worst first impression
-    available, and nothing else in the suite covers these URLs."""
-    links = _demo_links(client)
-    assert links, "the landing page offered no way in"
+    available, and nothing else in the suite covers these."""
+    entries = _demo_entries(client)
+    assert entries, "the landing page offered no way in"
 
-    for link in links:
-        response = client.get(link)
-        assert response.status_code == 302, f"{link} did not start a conversation"
+    for entry in entries:
+        response = _start(client, entry)
+        assert response.status_code == 302, f"{entry} did not start a conversation"
 
         row = Conversation.objects.get(id=_conversation_id(response["Location"]))
         greeting = row.messages.first()
@@ -77,10 +91,23 @@ def test_the_landing_page_creates_nothing(client):
     assert Conversation.objects.count() == before
 
 
+def test_starting_a_conversation_requires_a_post(client):
+    """The point of the change: a GET to this URL wrote a conversation, so a
+    refresh, a link prefetch or a crawler started one. It must not be reachable
+    that way at all — a redirect would just move the problem."""
+    entry = _demo_entries(client)[0]
+    before = Conversation.objects.count()
+
+    response = client.get(reverse("chat:new_conversation"), entry)
+
+    assert response.status_code == 405
+    assert Conversation.objects.count() == before
+
+
 def test_recent_conversations_are_listed_newest_first(client):
     started = [
-        Conversation.objects.get(id=_conversation_id(client.get(link)["Location"]))
-        for link in _demo_links(client)
+        Conversation.objects.get(id=_conversation_id(_start(client, entry)["Location"]))
+        for entry in _demo_entries(client)
     ]
     body = client.get("/").content.decode()
 
@@ -97,16 +124,16 @@ def test_recent_conversations_are_listed_newest_first(client):
     )
 
 
-def test_voice_links_land_on_the_voice_ui(client):
+def test_voice_entries_land_on_the_voice_ui(client):
     """One creation path, two destinations. A voice call needs the conversation
     to exist before it can be dialled — the greeting must be written down for
-    the bot to speak it — so `?surface=voice` redirects to the call page rather
+    the bot to speak it — so `surface=voice` redirects to the call page rather
     than voice creating its own conversation."""
-    voice_links = [link for link in _demo_links(client) if "surface=voice" in link]
-    assert voice_links
+    voice_entries = [entry for entry in _demo_entries(client) if entry.get("surface") == "voice"]
+    assert voice_entries
 
-    for link in voice_links:
-        response = client.get(link)
+    for entry in voice_entries:
+        response = _start(client, entry)
         assert response.status_code == 302
         assert response["Location"].endswith("/voice/"), response["Location"]
         assert client.get(response["Location"]).status_code == 200
@@ -116,8 +143,8 @@ def test_the_transcript_endpoint_reports_what_the_voice_ui_needs(client):
     """The voice UI polls this instead of tapping the audio pipeline: every turn
     is persisted before the agent finishes speaking it, so the database is a
     current view of a live call."""
-    link = next(link for link in _demo_links(client) if "surface=voice" not in link)
-    conversation_id = _conversation_id(client.get(link)["Location"])
+    entry = next(entry for entry in _demo_entries(client) if "surface" not in entry)
+    conversation_id = _conversation_id(_start(client, entry)["Location"])
 
     payload = client.get(f"/chat/{conversation_id}/transcript.json").json()
 
@@ -136,8 +163,10 @@ def test_the_transcript_endpoint_reports_the_conversation_language(client):
     state rather than from whatever the call was dialled with — the whole point
     is that it can change mid-conversation."""
     spanish = next(
-        link for link in _demo_links(client) if "language=es" in link and "surface=voice" not in link
+        entry
+        for entry in _demo_entries(client)
+        if entry.get("language") == "es" and "surface" not in entry
     )
-    conversation_id = _conversation_id(client.get(spanish)["Location"])
+    conversation_id = _conversation_id(_start(client, spanish)["Location"])
 
     assert client.get(f"/chat/{conversation_id}/transcript.json").json()["language"] == "es"

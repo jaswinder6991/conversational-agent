@@ -28,11 +28,16 @@
 
     .row { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin-bottom: .5rem; }
     .row > .label { font-size: .78rem; color: var(--muted); width: 3.4rem; flex-shrink: 0; }
-    a.btn {
+    /* Both <a> and <button>, since starting a conversation is a POST and so has
+       to be a real form — the transparent border keeps the two the same size. */
+    .btn {
       font-size: .85rem; text-decoration: none; padding: .3rem .75rem;
       border-radius: .4rem; background: var(--indigo); color: #fff;
+      border: 1px solid transparent; font-family: inherit; line-height: 1.5;
+      cursor: pointer;
     }
-    a.btn.ghost { background: #fff; color: var(--indigo); border: 1px solid var(--indigo); }
+    .btn.ghost { background: #fff; color: var(--indigo); border-color: var(--indigo); }
+    .entry { margin: 0; }
 
     code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .78rem; }
     /* These are commands to copy, so they wrap rather than scroll — a
@@ -68,17 +73,30 @@
       <h3>{{ workflow.title }} <span class="slots">· {{ workflow.slot_count }} slots · <code>{{ workflow.name }}</code></span></h3>
       <p class="objective">{{ workflow.objective }}</p>
 
+      {% comment %}Forms, not links: starting a conversation writes, and as a GET
+      it happened on a refresh, a link prefetch or any crawler that reached the
+      URL. Same fields either way — `surface` is the only difference between the
+      two rows, which is what keeps it one creation path.{% endcomment %}
       <div class="row">
         <span class="label">Chat</span>
         {% for language in workflow.languages %}
-          <a class="btn" href="{{ language.chat_url }}">{{ language.label }}</a>
+          <form class="entry" method="post" action="{% url 'chat:new_conversation' %}">
+            {% csrf_token %}
+            {% for name, value in language.fields.items %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+            <button class="btn" type="submit">{{ language.label }}</button>
+          </form>
         {% endfor %}
       </div>
 
       <div class="row">
         <span class="label">Voice</span>
         {% for language in workflow.languages %}
-          <a class="btn ghost" href="{{ language.voice_url }}">{{ language.label }}</a>
+          <form class="entry" method="post" action="{% url 'chat:new_conversation' %}">
+            {% csrf_token %}
+            {% for name, value in language.fields.items %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+            <input type="hidden" name="surface" value="voice">
+            <button class="btn ghost" type="submit">{{ language.label }}</button>
+          </form>
         {% endfor %}
       </div>
     </div>

@@ -22,9 +22,8 @@ REVISED_RETURN = (date.today() + timedelta(days=35)).isoformat()
 HAPPY_PATH = ["yes", EXPECTED_RETURN, "yes", "no", "40", "morning", "no"]
 
 
-def _start(client: Client, employee_name="David") -> Conversation:
-    url = reverse("chat:new_conversation") + f"?employee_name={employee_name}"
-    response = client.get(url)
+def _start(client: Client, **fields) -> Conversation:
+    response = client.post(reverse("chat:new_conversation"), {"employee_name": "David", **fields})
     assert response.status_code == 302
     conversation_id = response["Location"].rstrip("/").split("/")[-1]
     return Conversation.objects.get(id=conversation_id)
@@ -41,15 +40,9 @@ def test_new_conversation_seeds_state_and_greeting(client):
 def test_expected_return_date_is_reachable_and_produces_delayed_status(client):
     """Regression: return_status can only ever resolve to 'delayed' if
     expected_return_date was actually seeded through a real entry point, not
-    just injected by a test fixture — this drives it through the same GET
-    query param a reviewer or the seed command would use."""
-    url = (
-        reverse("chat:new_conversation")
-        + f"?employee_name=David&expected_return_date={EXPECTED_RETURN}"
-    )
-    response = client.get(url)
-    conversation_id = response["Location"].rstrip("/").split("/")[-1]
-    row = Conversation.objects.get(id=conversation_id)
+    just injected by a test fixture — this drives it through the same form field
+    a reviewer or the seed command would use."""
+    row = _start(client, expected_return_date=EXPECTED_RETURN)
     assert row.context["expected_return_date"] == EXPECTED_RETURN
 
     conv_url = reverse("chat:conversation", args=[row.id])
