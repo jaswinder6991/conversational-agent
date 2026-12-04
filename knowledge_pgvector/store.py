@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 
 from asgiref.sync import sync_to_async
 from django.conf import settings
@@ -10,10 +11,12 @@ from pgvector.django import CosineDistance
 from engine.knowledge import Passage
 from knowledge_pgvector.gate import looks_like_a_question
 from knowledge_pgvector.models import PolicyChunk
+from persistence_django.db import releasing
 
 logger = logging.getLogger(__name__)
 
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+# Same override as llm_providers.openrouter_provider — see the note there.
+OPENROUTER_BASE_URL = os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
 
 
 class PgVectorKnowledgeBase:
@@ -58,7 +61,11 @@ class PgVectorKnowledgeBase:
         response = await self._client.embeddings.create(model=self._model, input=text)
         return response.data[0].embedding
 
+    # Released for the same reason the persistence store releases: retrieval
+    # runs *before* the turn dispatches its LLM calls, so a connection left
+    # open here is held across all of them.
     @sync_to_async(thread_sensitive=True)
+    @releasing
     def _nearest(self, embedding: list[float], limit: int) -> list[Passage]:
         """Cosine distance, converted to a similarity score.
 

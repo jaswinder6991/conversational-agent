@@ -15,3 +15,6 @@ docs/
 problem.md
 prd.md
 TECHNICAL_CONSTITUTION.md
+
+# Load-test output (CSVs, HTML reports) — the harness is tracked, runs are not.
+loadtest/results/
